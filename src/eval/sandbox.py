@@ -38,18 +38,28 @@ def _safe_rmtree(path: Path) -> None:
 def _run_git(cwd: Path, args: list[str], *, check: bool = True, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
     """Execute a git subcommand inside ``cwd`` with UTF-8 decoding and optional stdin patch.
 
-    Exists to centralize git subprocess flags and error formatting for workspace ops.
+    Exists to centralize git subprocess flags, preserve LF line endings on Windows stdin, and format errors.
     """
-    proc = subprocess.run(
+    stdin_bytes: bytes | None = None
+    if input_text is not None:
+        normalized = input_text.replace("\r\n", "\n")
+        if normalized and not normalized.endswith("\n"):
+            normalized += "\n"
+        stdin_bytes = normalized.encode("utf-8")
+
+    raw_proc = subprocess.run(
         ["git", *args],
         cwd=str(cwd),
-        input=input_text,
+        input=stdin_bytes,
         capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
         timeout=60.0,
         check=False,
+    )
+    proc = subprocess.CompletedProcess(
+        args=raw_proc.args,
+        returncode=raw_proc.returncode,
+        stdout=raw_proc.stdout.decode("utf-8", errors="replace"),
+        stderr=raw_proc.stderr.decode("utf-8", errors="replace"),
     )
     # Raise a clear diagnostic error only when caller requests strict return-code checking.
     if check and proc.returncode != 0:
@@ -57,6 +67,24 @@ def _run_git(cwd: Path, args: list[str], *, check: bool = True, input_text: str 
             f"git {' '.join(args)} failed (code={proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}"
         )
     return proc
+
+
+def _extract_test_files(test_patch: str) -> list[str]:
+    """Extract test file paths modified or created by ``test_patch`` unified diffs.
+
+    Exists so default pytest verification runs only the task's target test files.
+    """
+    files: list[str] = []
+    for line in test_patch.splitlines():
+        if not line.startswith("+++ b/"):
+            continue
+        rel = line[6:].strip()
+        if not rel.endswith(".py"):
+            continue
+        name = Path(rel).name
+        if (name.startswith("test_") or name.endswith("_test.py")) and rel not in files:
+            files.append(rel)
+    return files
 
 
 class TaskWorkspaceManager:
@@ -71,6 +99,7 @@ class TaskWorkspaceManager:
     ) -> None:
         """Configure snapshot root, verification command, and test timeout."""
         self.snapshots_dir = Path(snapshots_dir).resolve()
+        self._has_custom_test_command = test_command is not None
         self.test_command = test_command or f'"{sys.executable}" -m pytest'
         self.test_timeout_s = test_timeout_s
 
@@ -170,11 +199,19 @@ class TaskWorkspaceManager:
                         error=f"Ground-truth test_patch failed to apply: {apply_test.stderr.strip()}",
                     )
 
+            cmd = self.test_command
+            # Scope default pytest runs to tests added/modified by task.test_patch.
+            if not self._has_custom_test_command:
+                target_files = _extract_test_files(task.test_patch)
+                if target_files:
+                    quoted = " ".join(f'"{f}"' for f in target_files)
+                    cmd = f"{cmd} {quoted}"
+
             env = dict(os.environ)
             env.update({"CI": "true", "GIT_TERMINAL_PROMPT": "0", "PAGER": "cat"})
             try:
                 test_proc = subprocess.run(
-                    self.test_command,
+                    cmd,
                     shell=True,
                     cwd=str(verify_dir),
                     env=env,
@@ -210,9 +247,17 @@ class TaskWorkspaceManager:
             _safe_rmtree(temp_root)
 
     def _prepare_clean_copy(self, source: Path, dest: Path, base_commit: str) -> None:
-        """Copy snapshot directory to ``dest`` and reset git state to ``base_commit``."""
+        """Copy snapshot directory to ``dest`` and reset git state to ``base_commit`` or ``HEAD``."""
         shutil.copytree(source, dest, symlinks=True)
-        # Hard-reset and clean untracked files when checking out a specific base SHA.
-        if (dest / ".git").exists() and base_commit and base_commit != "HEAD":
-            _run_git(dest, ["reset", "--hard", base_commit], check=True)
-            _run_git(dest, ["clean", "-fd"], check=True)
+        if not (dest / ".git").exists():
+            return
+        # Ignore POSIX executable-bit diffs when tarball snapshots are extracted on Windows.
+        _run_git(dest, ["config", "core.filemode", "false"], check=False)
+        target_ref = "HEAD"
+        if base_commit and base_commit != "HEAD":
+            probe = _run_git(dest, ["rev-parse", "--verify", "--quiet", f"{base_commit}^{{commit}}"], check=False)
+            # Fall back to snapshot HEAD/export_ref when shallow archives omit the upstream base SHA.
+            if probe.returncode == 0:
+                target_ref = base_commit
+        _run_git(dest, ["reset", "--hard", target_ref], check=True)
+        _run_git(dest, ["clean", "-fd"], check=True)
