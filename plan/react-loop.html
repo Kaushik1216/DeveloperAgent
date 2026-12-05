@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ReAct Loop Plan — Plan</title>
+  <link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="brand">Developer Agent</div>
+      <div class="brand-sub">Engineering Plan &amp; Tracker</div>
+      <div class="nav-section">Component Plans</div>
+      <ul class="nav-list">
+        <li><a href="index.html">Master Roadmap</a></li>
+        <li><a href="llm-client.html">Remote LLM Client</a></li>
+        <li><a href="react-loop.html" class="active">ReAct Loop &amp; State</a></li>
+        <li><a href="prompt-builder.html">Prompt Builder</a></li>
+        <li><a href="memory-management.html">Memory Management</a></li>
+        <li><a href="tools-execution.html">Tools &amp; Sandbox</a></li>
+        <li><a href="evaluation-harness.html">Evaluation Harness</a></li>
+      </ul>
+      <div class="nav-section">Cross Links</div>
+      <ul class="nav-list">
+        <li><a href="../docs/react-loop.html">Component Docs &rarr;</a></li>
+        <li><a href="../eval-data/index.html">Eval Data Registry</a></li>
+      </ul>
+    </aside>
+
+    <main class="main">
+      <div class="breadcrumbs"><a href="index.html">Plan</a> / ReAct Loop &amp; State</div>
+      <h1>Plan: ReAct Loop &amp; State Machine <span class="badge badge-done">Phase 4 Complete</span></h1>
+      <p class="lead">
+        Build the core low-level execution loop, typed state object, action validation, and anti-loop safeguards.
+      </p>
+
+      <h2>Task Checklist</h2>
+      <table>
+        <thead>
+          <tr><th>ID</th><th>Task</th><th>Acceptance Criteria</th><th>Status</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>RCT-1</td>
+            <td>Define <code>AgentState</code>, <code>StepRecord</code>, and termination enums</td>
+            <td>Serializable to JSONL for trajectory replay (<code>src/agent/state.py</code>)</td>
+            <td><span class="badge badge-done">Done</span></td>
+          </tr>
+          <tr>
+            <td>RCT-2</td>
+            <td>Implement raw action parser &amp; argument validator</td>
+            <td>Handles native tool calls, fenced JSON, and emits precise correction prompts (<code>src/agent/parser.py</code>)</td>
+            <td><span class="badge badge-done">Done</span></td>
+          </tr>
+          <tr>
+            <td>RCT-3</td>
+            <td>Implement Think &rarr; Act &rarr; Observe loop with step &amp; error budgets</td>
+            <td>Halts cleanly on <code>final_answer</code>, <code>max_steps</code>, or consecutive parse failures (<code>src/agent/loop.py</code>)</td>
+            <td><span class="badge badge-done">Done</span></td>
+          </tr>
+          <tr>
+            <td>RCT-4</td>
+            <td>Add repeat-action &amp; stall detector</td>
+            <td>Detects identical consecutive tool calls &amp; cycles and injects corrective guidance (<code>src/agent/guard.py</code>)</td>
+            <td><span class="badge badge-done">Done</span></td>
+          </tr>
+          <tr>
+            <td>RCT-5</td>
+            <td>Write deterministic unit tests with scripted mock LLM responses</td>
+            <td>Covers happy path, parse recovery, tool error recovery, stall, overflow, and max-step (<code>tests/test_agent.py</code>)</td>
+            <td><span class="badge badge-done">Done</span></td>
+          </tr>
+        </tbody>
+      </table>
+    </main>
+  </div>
+</body>
+</html>

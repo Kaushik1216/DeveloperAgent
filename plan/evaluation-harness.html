@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Evaluation Harness Plan — Plan</title>
+  <link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="brand">Developer Agent</div>
+      <div class="brand-sub">Engineering Plan &amp; Tracker</div>
+      <div class="nav-section">Component Plans</div>
+      <ul class="nav-list">
+        <li><a href="index.html">Master Roadmap</a></li>
+        <li><a href="llm-client.html">Remote LLM Client</a></li>
+        <li><a href="react-loop.html">ReAct Loop &amp; State</a></li>
+        <li><a href="prompt-builder.html">Prompt Builder</a></li>
+        <li><a href="memory-management.html">Memory Management</a></li>
+        <li><a href="tools-execution.html">Tools &amp; Sandbox</a></li>
+        <li><a href="evaluation-harness.html" class="active">Evaluation Harness</a></li>
+      </ul>
+      <div class="nav-section">Cross Links</div>
+      <ul class="nav-list">
+        <li><a href="../docs/evaluation-harness.html">Component Docs &rarr;</a></li>
+        <li><a href="../eval-data/index.html">Eval Data Registry</a></li>
+      </ul>
+    </aside>
+
+    <main class="main">
+      <div class="breadcrumbs"><a href="index.html">Plan</a> / Evaluation Harness</div>
+      <h1>Plan: Evaluation Harness &amp; Telemetry <span class="badge badge-pending">EVL-4 Pending</span></h1>
+      <p class="lead">
+        Connect the agent to the benchmark dataset in <code>eval-data/</code> for reproducible performance measurement.
+      </p>
+
+      <h2>Task Checklist</h2>
+      <table>
+        <thead>
+          <tr><th>ID</th><th>Task</th><th>Acceptance Criteria</th><th>Status</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>EVL-1</td>
+            <td>Document dataset schema &amp; verification protocol in <code>eval-data/</code></td>
+            <td>129 tasks from <code>dataset/tasks.jsonl</code> documented in <a href="../eval-data/index.html">eval-data/index.html</a></td>
+            <td><span class="badge badge-done">Done</span></td>
+          </tr>
+          <tr>
+            <td>EVL-2</td>
+            <td>Build isolated task workspace setup &amp; teardown runner</td>
+            <td>Each task runs in clean git/dir copy without cross-task contamination (<code>src/eval/sandbox.py</code>)</td>
+            <td><span class="badge badge-done">Done</span></td>
+          </tr>
+          <tr>
+            <td>EVL-3</td>
+            <td>Implement trajectory JSONL logger &amp; summary HTML/JSON report generator</td>
+            <td>Records per-step prompts, tool calls, tokens, TTFT, and failure taxonomy (<code>src/eval/reporter.py</code>)</td>
+            <td><span class="badge badge-done">Done</span></td>
+          </tr>
+          <tr>
+            <td>EVL-4</td>
+            <td>Run baseline evaluation &amp; failure taxonomy review</td>
+            <td>Execute <code>python -m src.eval</code> on remote 129-task dataset to establish baseline pass rate</td>
+            <td><span class="badge badge-pending">Pending</span></td>
+          </tr>
+        </tbody>
+      </table>
+    </main>
+  </div>
+</body>
+</html>

@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Prompt Builder — Docs</title>
+  <link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="brand">Developer Agent</div>
+      <div class="brand-sub">Zero-Framework Engineering Docs</div>
+      <div class="nav-section">Documentation</div>
+      <ul class="nav-list">
+        <li><a href="index.html">Architecture Overview</a></li>
+        <li><a href="llm-client.html">Remote LLM Client</a></li>
+        <li><a href="react-loop.html">ReAct Loop &amp; State</a></li>
+        <li><a href="prompt-builder.html" class="active">Prompt Builder</a></li>
+        <li><a href="memory-management.html">Memory Management</a></li>
+        <li><a href="tools-execution.html">Tools &amp; Sandbox</a></li>
+        <li><a href="evaluation-harness.html">Evaluation Harness</a></li>
+      </ul>
+      <div class="nav-section">Cross Links</div>
+      <ul class="nav-list">
+        <li><a href="../plan/prompt-builder.html">Component Plan &rarr;</a></li>
+        <li><a href="../plan/index.html">Master Roadmap</a></li>
+      </ul>
+    </aside>
+
+    <main class="main">
+      <div class="breadcrumbs"><a href="index.html">Docs</a> / Prompt Builder</div>
+      <h1>Prompt Builder &amp; Token Budget Engine <span class="badge badge-done">Implemented</span></h1>
+      <p class="lead">
+        Five-layer prompt assembly pipeline in <code>src/prompt/</code> designed for remote KV-cache prefix reuse,
+        dual-mode tool serialization (<code>native</code> and <code>text_react</code>), and pre-flight token budgeting.
+      </p>
+
+      <h2>High-Level Sequence Diagram</h2>
+      <div class="diagram-panel">
+        <div class="diagram-header">
+          <strong>5-Layer Assembly &amp; Pre-Flight Token Budget Loop Sequence</strong>
+          <a href="diagrams/prompt-sequence.html" target="_blank" rel="noopener">Open Interactive Diagram &#8599;</a>
+        </div>
+        <iframe class="diagram-frame" src="diagrams/prompt-sequence.html" title="Prompt Builder High-Level Sequence Diagram" loading="lazy"></iframe>
+      </div>
+
+      <h2>Low-Level Design (LLD) Diagram</h2>
+      <div class="diagram-panel">
+        <div class="diagram-header">
+          <strong><code>src/prompt/</code> Component &amp; Budgeter LLD</strong>
+          <a href="diagrams/prompt-lld.html" target="_blank" rel="noopener">Open Interactive Diagram &#8599;</a>
+        </div>
+        <iframe class="diagram-frame" src="diagrams/prompt-lld.html" title="Prompt Builder LLD Diagram" loading="lazy"></iframe>
+      </div>
+
+      <h2>LLD Class &amp; Protocol Contracts</h2>
+      <table>
+        <thead>
+          <tr><th>File &amp; Symbol</th><th>Responsibility</th><th>Key Methods &amp; Invariants</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>src/prompt/templates.py</code><br><code>build_system_prompt</code></td>
+            <td>Renders immutable Layer 1 instructions enforcing inspect &rarr; edit &rarr; verify discipline.</td>
+            <td>Appends <code>TEXT_REACT_INSTRUCTIONS</code> and text tool docs only when <code>text_react_mode=True</code>.</td>
+          </tr>
+          <tr>
+            <td><code>src/prompt/serializer.py</code><br><code>ToolSchemaSerializer</code></td>
+            <td>Single-source-of-truth serializer reading <code>ToolRegistry</code> metadata.</td>
+            <td><code>to_openai_tools(registry)</code> exports OpenAI JSON schemas; <code>to_text_react_docs(registry)</code> renders text descriptions.</td>
+          </tr>
+          <tr>
+            <td><code>src/prompt/snapshot.py</code><br><code>EnvironmentSnapshotBuilder</code></td>
+            <td>Builds immutable per-task OS, Python runtime, and depth&le;2 repository tree.</td>
+            <td><code>build(workspace_root) -&gt; EnvironmentSnapshot</code> filters <code>DEFAULT_IGNORE_DIRS</code> and caps at 80 entries (&lt;50ms).</td>
+          </tr>
+          <tr>
+            <td><code>src/prompt/tokenizer.py</code><br><code>TokenEstimator</code> / <code>CharHeuristicTokenEstimator</code></td>
+            <td>Protocol and conservative zero-dependency BPE token estimator.</td>
+            <td><code>estimate_messages(messages, tools)</code> uses <code>1.15 * len(text) / 3.5</code> + 8 tokens per message overhead.</td>
+          </tr>
+          <tr>
+            <td><code>src/prompt/builder.py</code><br><code>PromptBuilder</code> / <code>PromptConfig</code> / <code>BuiltPrompt</code></td>
+            <td>Assembles 5 layers and enforces <code>input_token_budget</code> before HTTP dispatch.</td>
+            <td><code>input_token_budget = max_context_tokens - max_output_tokens - budget_safety_reserve</code>; keeps <code>role="system"</code> strictly at index 0; loops <code>memory.compact_one_step()</code> when over budget.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h2>Prompt Layering Architecture</h2>
+      <table>
+        <thead>
+          <tr><th>Layer</th><th>Mutability</th><th>Contents</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>1. Static System Prefix</td><td>Immutable per run</td><td>System role (index 0 only), edit-then-verify rules, and tool contracts.</td></tr>
+          <tr><td>2. Environment Snapshot + Task</td><td>Immutable per task</td><td>OS, Python version, repo tree (depth&le;2), and task prompt (KV-cache friendly).</td></tr>
+          <tr><td>3. Working Memory Block</td><td>Updated per step</td><td>Tier 1 <code>PinnedFacts</code> + Tier 3 compacted history emitted as a <code>user</code> block.</td></tr>
+          <tr><td>4. Active Trajectory</td><td>Appended per turn</td><td>Tier 2 rolling turns formatted for <code>native</code> (<code>tool_calls</code>/<code>tool</code>) or <code>text_react</code>.</td></tr>
+          <tr><td>5. Step Epilogue (Optional)</td><td>Dynamic</td><td>Remaining-step budget notice emitted when <code>max_steps - step_index &le; 3</code>.</td></tr>
+        </tbody>
+      </table>
+    </main>
+  </div>
+</body>
+</html>

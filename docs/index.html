@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Architecture &amp; Code Docs — Developer Agent</title>
+  <link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="brand">Developer Agent</div>
+      <div class="brand-sub">Zero-Framework Engineering Docs</div>
+      <div class="nav-section">Documentation</div>
+      <ul class="nav-list">
+        <li><a href="index.html" class="active">Architecture Overview</a></li>
+        <li><a href="llm-client.html">Remote LLM Client</a></li>
+        <li><a href="react-loop.html">ReAct Loop &amp; State</a></li>
+        <li><a href="prompt-builder.html">Prompt Builder</a></li>
+        <li><a href="memory-management.html">Memory Management</a></li>
+        <li><a href="tools-execution.html">Tools &amp; Sandbox</a></li>
+        <li><a href="evaluation-harness.html">Evaluation Harness</a></li>
+      </ul>
+      <div class="nav-section">Cross Links</div>
+      <ul class="nav-list">
+        <li><a href="../plan/index.html">Planning &amp; Roadmap</a></li>
+        <li><a href="../eval-data/index.html">Eval Data Registry</a></li>
+      </ul>
+    </aside>
+
+    <main class="main">
+      <div class="breadcrumbs">Docs / Overview</div>
+      <h1>System Architecture &amp; Low-Level Design <span class="badge badge-done">Implemented</span></h1>
+      <p class="lead">
+        Low-level, framework-free Developer Agent built in pure Python (<code>httpx</code> + stdlib only).
+        Every subsystem is structured around an acyclic Low-Level Design (LLD) DAG and strict SOLID interfaces.
+      </p>
+
+      <div class="callout">
+        <strong>Implementation Status:</strong> All 6 core packages (<code>src/llm</code>,
+        <code>src/tools</code>, <code>src/memory</code>, <code>src/prompt</code>, <code>src/agent</code>, and
+        <code>src/eval</code>) are implemented and verified with unit and integration tests inside <code>.venv</code>.
+      </div>
+
+      <h2>High-Level Sequence Diagram</h2>
+      <div class="diagram-panel">
+        <div class="diagram-header">
+          <strong>System Execution Sequence (CLI / EvalRunner &rarr; ReactAgent &rarr; PromptBuilder / Memory / LLM / Tools)</strong>
+          <a href="diagrams/system-sequence.html" target="_blank" rel="noopener">Open Interactive Diagram &#8599;</a>
+        </div>
+        <iframe class="diagram-frame" src="diagrams/system-sequence.html" title="Developer Agent High-Level Sequence Diagram" loading="lazy"></iframe>
+      </div>
+
+      <h2>System LLD &amp; Package Dependency DAG</h2>
+      <div class="diagram-panel">
+        <div class="diagram-header">
+          <strong>Component LLD &amp; Acyclic Package Boundaries</strong>
+          <a href="diagrams/system-lld.html" target="_blank" rel="noopener">Open Interactive Diagram &#8599;</a>
+        </div>
+        <iframe class="diagram-frame" src="diagrams/system-lld.html" title="Developer Agent System LLD Diagram" loading="lazy"></iframe>
+      </div>
+
+      <h2>LLD &amp; SOLID Architecture Matrix</h2>
+      <table>
+        <thead>
+          <tr><th>Principle</th><th>Architectural Realization</th><th>Key Interfaces / Classes</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Single Responsibility (SRP)</strong></td>
+            <td>Isolates path confinement, schema validation, observation truncation, raw persistence, action parsing, and loop guarding into single-purpose classes.</td>
+            <td><code>WorkspaceSandbox</code>, <code>ToolSpec</code>, <code>ObservationTruncator</code>, <code>TrajectoryStore</code>, <code>ActionParser</code>, <code>LoopDetector</code></td>
+          </tr>
+          <tr>
+            <td><strong>Open/Closed (OCP)</strong></td>
+            <td>Adding a new tool requires only subclassing <code>BaseTool</code> and registering in <code>ToolRegistry</code>; prompt schema export and ReAct dispatch adapt automatically.</td>
+            <td><code>BaseTool</code>, <code>ToolRegistry</code>, <code>ToolSchemaSerializer</code></td>
+          </tr>
+          <tr>
+            <td><strong>Liskov Substitution (LSP)</strong></td>
+            <td>Every concrete tool implements uniform <code>spec</code> and <code>execute(**kwargs) -&gt; ToolResult</code> contracts without raising unhandled exceptions out of <code>dispatch()</code>.</td>
+            <td><code>ListDirTool</code>, <code>ReadFileTool</code>, <code>EditFileTool</code>, <code>WriteFileTool</code>, <code>SearchCodeTool</code>, <code>RunShellTool</code></td>
+          </tr>
+          <tr>
+            <td><strong>Interface Segregation &amp; DIP</strong></td>
+            <td>Orchestrators depend on minimal structural <code>Protocol</code>s rather than concrete network or summarizer classes.</td>
+            <td><code>LLMClientProtocol</code>, <code>TokenEstimator</code>, <code>CompactionSummarizer</code>, <code>AgentFactory</code></td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h2>Dependency-Inverted Protocols &amp; Package Contracts</h2>
+      <table>
+        <thead>
+          <tr><th>Layer</th><th>Package</th><th>Core Public Types</th><th>Depends On</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Transport</td><td><code>src/llm/</code></td><td><code>LLMConfig</code>, <code>RemoteLLMClient</code>, <code>LLMResponse</code>, <code>RawToolCall</code>, <code>SSHTunnel</code></td><td><code>httpx</code>, stdlib</td></tr>
+          <tr><td>Layer 1</td><td><code>src/tools/</code></td><td><code>WorkspaceSandbox</code>, <code>ToolRegistry</code>, <code>BaseTool</code>, <code>ToolSpec</code>, <code>ToolResult</code></td><td>stdlib only</td></tr>
+          <tr><td>Layer 2</td><td><code>src/memory/</code></td><td><code>MemoryManager</code>, <code>PinnedFacts</code>, <code>TrajectoryStore</code>, <code>ObservationTruncator</code></td><td>stdlib only</td></tr>
+          <tr><td>Layer 3</td><td><code>src/prompt/</code></td><td><code>PromptBuilder</code>, <code>ToolSchemaSerializer</code>, <code>EnvironmentSnapshotBuilder</code>, <code>TokenEstimator</code></td><td><code>src/tools</code>, <code>src/memory</code></td></tr>
+          <tr><td>Layer 4</td><td><code>src/agent/</code></td><td><code>ReactAgent</code>, <code>AgentState</code>, <code>ActionParser</code>, <code>LoopDetector</code>, <code>LLMClientProtocol</code></td><td><code>tools</code>, <code>memory</code>, <code>prompt</code></td></tr>
+          <tr><td>Layer 5</td><td><code>src/eval/</code></td><td><code>EvalRunner</code>, <code>TaskWorkspaceManager</code>, <code>EvalReporter</code>, <code>load_tasks</code>, <code>FailureCategory</code></td><td><code>agent</code>, <code>tools</code>, <code>llm</code></td></tr>
+        </tbody>
+      </table>
+
+      <h2>Component Documentation Index</h2>
+      <div class="grid">
+        <div class="card">
+          <h3><a href="llm-client.html">1. Remote LLM Client</a></h3>
+          <p>Direct HTTP/SSE client, retry/backoff, context-overflow classification, and loopback SSH tunnel manager.</p>
+        </div>
+        <div class="card">
+          <h3><a href="react-loop.html">2. ReAct Loop &amp; State</a></h3>
+          <p>Think &rarr; Act &rarr; Observe state machine, serializable <code>AgentState</code>, dual-mode <code>ActionParser</code>, and <code>LoopDetector</code>.</p>
+        </div>
+        <div class="card">
+          <h3><a href="prompt-builder.html">3. Prompt Builder</a></h3>
+          <p>5-layer KV-cache prefix-stable prompt builder, schema serializer, repo snapshot, and pre-flight token budgeter.</p>
+        </div>
+        <div class="card">
+          <h3><a href="memory-management.html">4. Memory Management</a></h3>
+          <p>Append-only <code>TrajectoryStore</code>, head+tail <code>ObservationTruncator</code>, stale read eviction, and 3-tier compaction.</p>
+        </div>
+        <div class="card">
+          <h3><a href="tools-execution.html">5. Tools &amp; Sandbox</a></h3>
+          <p><code>WorkspaceSandbox</code>, <code>ToolRegistry</code>, filesystem/diff tools, ripgrep/Python search, and timeout-guarded shell.</p>
+        </div>
+        <div class="card">
+          <h3><a href="evaluation-harness.html">6. Evaluation Harness</a></h3>
+          <p>Isolated git workspace checkout, ground-truth <code>test_patch</code> verification, failure taxonomy, and HTML/JSON reports.</p>
+        </div>
+      </div>
+    </main>
+  </div>
+</body>
+</html>

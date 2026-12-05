@@ -1,0 +1,23 @@
+# Environments & caches
+.venv/
+__pycache__/
+*.pyc
+logs/
+results/
+.pytest_cache/
+eval-data/dataset/
+*.visual-check.*
+
+# Secrets & remote server configuration
+.env
+.env.*
+!.env.example
+
+# LLM inference code, scripts, tests, and docs (kept local/private, not pushed to git remote)
+src/llm/
+scripts/
+tests/test_llm_client.py
+tests/test_tunnel.py
+docs/llm-client.html
+docs/diagrams/llm-client-*.html
+plan/llm-client.html

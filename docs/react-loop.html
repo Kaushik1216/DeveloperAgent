@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ReAct Loop &amp; State — Docs</title>
+  <link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="brand">Developer Agent</div>
+      <div class="brand-sub">Zero-Framework Engineering Docs</div>
+      <div class="nav-section">Documentation</div>
+      <ul class="nav-list">
+        <li><a href="index.html">Architecture Overview</a></li>
+        <li><a href="llm-client.html">Remote LLM Client</a></li>
+        <li><a href="react-loop.html" class="active">ReAct Loop &amp; State</a></li>
+        <li><a href="prompt-builder.html">Prompt Builder</a></li>
+        <li><a href="memory-management.html">Memory Management</a></li>
+        <li><a href="tools-execution.html">Tools &amp; Sandbox</a></li>
+        <li><a href="evaluation-harness.html">Evaluation Harness</a></li>
+      </ul>
+      <div class="nav-section">Cross Links</div>
+      <ul class="nav-list">
+        <li><a href="../plan/react-loop.html">Component Plan &rarr;</a></li>
+        <li><a href="../plan/index.html">Master Roadmap</a></li>
+      </ul>
+    </aside>
+
+    <main class="main">
+      <div class="breadcrumbs"><a href="index.html">Docs</a> / ReAct Loop &amp; State</div>
+      <h1>ReAct Loop &amp; State Machine <span class="badge badge-done">Implemented</span></h1>
+      <p class="lead">
+        Deterministic Think &rarr; Parse &rarr; Guard &rarr; Act &rarr; Observe execution engine in
+        <code>src/agent/</code> with explicit serializable state, dual-mode action parsing, and repeat/oscillation guards.
+      </p>
+
+      <h2>High-Level Sequence Diagram</h2>
+      <div class="diagram-panel">
+        <div class="diagram-header">
+          <strong>ReAct Turn Lifecycle (Think &rarr; Parse &rarr; Loop Guard &rarr; Tool Dispatch &rarr; Persist)</strong>
+          <a href="diagrams/react-loop-sequence.html" target="_blank" rel="noopener">Open Interactive Diagram &#8599;</a>
+        </div>
+        <iframe class="diagram-frame" src="diagrams/react-loop-sequence.html" title="ReAct Loop High-Level Sequence Diagram" loading="lazy"></iframe>
+      </div>
+
+      <h2>Low-Level Design (LLD) Diagram</h2>
+      <div class="diagram-panel">
+        <div class="diagram-header">
+          <strong><code>src/agent/</code> State Machine, Parser &amp; Loop Guard LLD</strong>
+          <a href="diagrams/react-loop-lld.html" target="_blank" rel="noopener">Open Interactive Diagram &#8599;</a>
+        </div>
+        <iframe class="diagram-frame" src="diagrams/react-loop-lld.html" title="ReAct Loop LLD Diagram" loading="lazy"></iframe>
+      </div>
+
+      <h2>LLD Class &amp; Protocol Contracts</h2>
+      <table>
+        <thead>
+          <tr><th>File &amp; Symbol</th><th>Responsibility</th><th>Key Methods &amp; Invariants</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>src/agent/state.py</code><br><code>AgentStatus</code> / <code>TokenTotals</code> / <code>StepRecord</code> / <code>AgentState</code></td>
+            <td>Explicit serializable state machine and per-step telemetry accumulator.</td>
+            <td>Statuses: <code>RUNNING</code>, <code>COMPLETED</code>, <code>MAX_STEPS</code>, <code>STALLED</code>, <code>ERROR</code>; supports <code>to_dict()</code>, <code>from_dict()</code>, <code>to_jsonl()</code>, and <code>save_jsonl()</code>.</td>
+          </tr>
+          <tr>
+            <td><code>src/agent/parser.py</code><br><code>ActionParser</code> / <code>ParsedAction</code></td>
+            <td>Normalizes native <code>tool_calls[]</code>, <code>&lt;tool_call&gt;</code> tags, and fenced JSON blocks.</td>
+            <td>Validates tool names &amp; schemas via <code>ToolRegistry</code>; turns malformed JSON or unknown tools into <code>ActionKind.PARSE_ERROR</code> self-correction prompts instead of raising.</td>
+          </tr>
+          <tr>
+            <td><code>src/agent/guard.py</code><br><code>LoopDetector</code> / <code>LoopGuardConfig</code></td>
+            <td>Detects repeated identical tool calls and alternating 2-step oscillation cycles.</td>
+            <td><code>check_and_record()</code> hashes canonical <code>(name, arguments)</code>; emits <code>NUDGE</code> at <code>repeat_nudge_threshold=2</code> and <code>STALL</code> at <code>repeat_stall_threshold=4</code> or 3 A-B cycle repeats.</td>
+          </tr>
+          <tr>
+            <td><code>src/agent/loop.py</code><br><code>ReactAgent</code> / <code>LLMClientProtocol</code> / <code>AgentConfig</code></td>
+            <td>Orchestrates execution loop with step budgets, parse-error budgets, and overflow recovery.</td>
+            <td><code>run(task_prompt, *, task_id, trajectory_path, memory) -&gt; AgentState</code>; catches <code>ContextOverflowError</code>, runs <code>compact_one_step()</code>, and retries once.</td>
+          </tr>
+          <tr>
+            <td><code>src/agent/cli.py</code><br><code>python -m src.agent</code></td>
+            <td>Single-task CLI runner with optional SSH tunnel and live step telemetry.</td>
+            <td>Accepts <code>--workspace</code>, <code>--task</code>, <code>--max-steps</code>, <code>--mode native|text_react</code>, <code>--tunnel</code>, and <code>--trajectory-out</code>.</td>
+          </tr>
+        </tbody>
+      </table>
+    </main>
+  </div>
+</body>
+</html>

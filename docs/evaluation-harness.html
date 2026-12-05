@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Evaluation Harness — Docs</title>
+  <link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="brand">Developer Agent</div>
+      <div class="brand-sub">Zero-Framework Engineering Docs</div>
+      <div class="nav-section">Documentation</div>
+      <ul class="nav-list">
+        <li><a href="index.html">Architecture Overview</a></li>
+        <li><a href="llm-client.html">Remote LLM Client</a></li>
+        <li><a href="react-loop.html">ReAct Loop &amp; State</a></li>
+        <li><a href="prompt-builder.html">Prompt Builder</a></li>
+        <li><a href="memory-management.html">Memory Management</a></li>
+        <li><a href="tools-execution.html">Tools &amp; Sandbox</a></li>
+        <li><a href="evaluation-harness.html" class="active">Evaluation Harness</a></li>
+      </ul>
+      <div class="nav-section">Cross Links</div>
+      <ul class="nav-list">
+        <li><a href="../plan/evaluation-harness.html">Component Plan &rarr;</a></li>
+        <li><a href="../eval-data/index.html">Eval Data Registry</a></li>
+      </ul>
+    </aside>
+
+    <main class="main">
+      <div class="breadcrumbs"><a href="index.html">Docs</a> / Evaluation Harness</div>
+      <h1>Evaluation Harness &amp; Telemetry <span class="badge badge-done">Implemented</span></h1>
+      <p class="lead">
+        Hermetic benchmark execution and telemetry reporting system in <code>src/eval/</code> for evaluating
+        patch correctness, step efficiency, token usage, TTFT, and failure taxonomy against <code>tasks.jsonl</code>.
+      </p>
+
+      <h2>High-Level Sequence Diagram</h2>
+      <div class="diagram-panel">
+        <div class="diagram-header">
+          <strong>Isolated Task Execution, Patch Verification &amp; Reporting Sequence</strong>
+          <a href="diagrams/eval-sequence.html" target="_blank" rel="noopener">Open Interactive Diagram &#8599;</a>
+        </div>
+        <iframe class="diagram-frame" src="diagrams/eval-sequence.html" title="Evaluation Harness High-Level Sequence Diagram" loading="lazy"></iframe>
+      </div>
+
+      <h2>Low-Level Design (LLD) Diagram</h2>
+      <div class="diagram-panel">
+        <div class="diagram-header">
+          <strong><code>src/eval/</code> Benchmark Pipeline &amp; Telemetry LLD</strong>
+          <a href="diagrams/eval-lld.html" target="_blank" rel="noopener">Open Interactive Diagram &#8599;</a>
+        </div>
+        <iframe class="diagram-frame" src="diagrams/eval-lld.html" title="Evaluation Harness LLD Diagram" loading="lazy"></iframe>
+      </div>
+
+      <h2>LLD Class &amp; Module Contracts</h2>
+      <table>
+        <thead>
+          <tr><th>File &amp; Symbol</th><th>Responsibility</th><th>Key Methods &amp; Invariants</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>src/eval/models.py</code><br><code>FailureCategory</code> / <code>EvalTask</code> / <code>TaskResult</code> / <code>EvalSummary</code></td>
+            <td>Typed task specs, verification results, failure enums, and aggregate summary models.</td>
+            <td><code>EvalTask.from_dict()</code> enforces <code>instance_id</code>, <code>repo</code>, <code>base_commit</code>, and <code>problem_statement</code>.</td>
+          </tr>
+          <tr>
+            <td><code>src/eval/loader.py</code><br><code>load_tasks</code> / <code>build_task_id_mapping</code> / <code>save_task_id_mapping</code></td>
+            <td>JSONL manifest loader with repo/ID/limit filters and standard <code>task_N</code> ID mapper.</td>
+            <td><code>eval-data/task_id_map.json</code> maps <code>task_1</code>&hellip;<code>task_129</code> to canonical <code>instance_id</code>s.</td>
+          </tr>
+          <tr>
+            <td><code>src/eval/sandbox.py</code><br><code>TaskWorkspaceManager</code></td>
+            <td>Isolated git workspace checkout, diff capture, ground-truth verification, and cleanup.</td>
+            <td><code>open_task_workspace(task)</code> checks out <code>base_commit</code> in a clean temp dir; <code>capture_git_diff()</code> runs <code>git add -N .</code> + <code>git diff --binary</code>; <code>verify_patch()</code> applies agent patch + <code>test_patch</code> in a second clean copy and runs <code>pytest</code>; cleans up read-only <code>.git</code> files safely.</td>
+          </tr>
+          <tr>
+            <td><code>src/eval/reporter.py</code><br><code>EvalReporter</code></td>
+            <td>Writes per-task trajectories, aggregate JSON metrics, and standalone HTML dashboard.</td>
+            <td><code>write_task_trajectory()</code> writes <code>trajectories/&lt;safe_id&gt;.jsonl</code>; <code>write_summary()</code> writes <code>summary.json</code> and <code>report.html</code>.</td>
+          </tr>
+          <tr>
+            <td><code>src/eval/runner.py</code><br><code>EvalRunner</code> / <code>AgentFactory</code> / <code>classify_failure</code></td>
+            <td>Coordinates two-phase evaluation and computes Pass@1, p95 steps, TTFT, and taxonomy.</td>
+            <td>Exposes only <code>task.problem_statement</code> to the agent (never <code>patch</code>, <code>test_patch</code>, or <code>hints_text</code>).</td>
+          </tr>
+          <tr>
+            <td><code>src/eval/cli.py</code><br><code>python -m src.eval</code></td>
+            <td>CLI runner for local or remote-tunneled benchmark evaluation runs.</td>
+            <td>Supports <code>--tasks</code>, <code>--snapshots</code>, <code>--output-dir</code>, <code>--repo</code>, <code>--limit</code>, <code>--max-steps</code>, <code>--tunnel</code>, and <code>--no-verify</code>.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h2>Failure Taxonomy</h2>
+      <ul>
+        <li><code>none</code>: Passed ground-truth verification tests.</li>
+        <li><code>parse_error</code>: Aborted due to consecutive malformed action outputs.</li>
+        <li><code>context_overflow</code>: Exhausted context even after compaction recovery.</li>
+        <li><code>loop_stall</code>: Halted by <code>LoopDetector</code> repeat or oscillation guard.</li>
+        <li><code>wrong_edit</code>: Generated patch failed to apply cleanly to <code>base_commit</code>.</li>
+        <li><code>test_failure</code>: Patch applied cleanly, but ground-truth verification <code>pytest</code> failed.</li>
+        <li><code>remote_llm_timeout</code>: Remote inference endpoint timed out or became unavailable.</li>
+        <li><code>max_steps</code>: Exhausted step budget before emitting a final answer.</li>
+        <li><code>setup_error</code>: Snapshot checkout or workspace setup error.</li>
+      </ul>
+    </main>
+  </div>
+</body>
+</html>

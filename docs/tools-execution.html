@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Tools &amp; Sandbox — Docs</title>
+  <link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="brand">Developer Agent</div>
+      <div class="brand-sub">Zero-Framework Engineering Docs</div>
+      <div class="nav-section">Documentation</div>
+      <ul class="nav-list">
+        <li><a href="index.html">Architecture Overview</a></li>
+        <li><a href="llm-client.html">Remote LLM Client</a></li>
+        <li><a href="react-loop.html">ReAct Loop &amp; State</a></li>
+        <li><a href="prompt-builder.html">Prompt Builder</a></li>
+        <li><a href="memory-management.html">Memory Management</a></li>
+        <li><a href="tools-execution.html" class="active">Tools &amp; Sandbox</a></li>
+        <li><a href="evaluation-harness.html">Evaluation Harness</a></li>
+      </ul>
+      <div class="nav-section">Cross Links</div>
+      <ul class="nav-list">
+        <li><a href="../plan/tools-execution.html">Component Plan &rarr;</a></li>
+        <li><a href="../plan/index.html">Master Roadmap</a></li>
+      </ul>
+    </aside>
+
+    <main class="main">
+      <div class="breadcrumbs"><a href="index.html">Docs</a> / Tools &amp; Sandbox</div>
+      <h1>Tool Registry &amp; Execution Sandbox <span class="badge badge-done">Implemented</span></h1>
+      <p class="lead">
+        Sandboxed, SOLID-structured toolset implemented in <code>src/tools/</code> with canonical path confinement,
+        strict schema validation, unique-match diff editing, and process-tree timeout cleanup.
+      </p>
+
+      <h2>High-Level Sequence Diagram</h2>
+      <div class="diagram-panel">
+        <div class="diagram-header">
+          <strong>Tool Validation, Path Confinement &amp; Execution Sequence</strong>
+          <a href="diagrams/tools-sequence.html" target="_blank" rel="noopener">Open Interactive Diagram &#8599;</a>
+        </div>
+        <iframe class="diagram-frame" src="diagrams/tools-sequence.html" title="Tools & Sandbox High-Level Sequence Diagram" loading="lazy"></iframe>
+      </div>
+
+      <h2>Low-Level Design (LLD) Diagram</h2>
+      <div class="diagram-panel">
+        <div class="diagram-header">
+          <strong><code>src/tools/</code> Component &amp; Sandbox LLD</strong>
+          <a href="diagrams/tools-lld.html" target="_blank" rel="noopener">Open Interactive Diagram &#8599;</a>
+        </div>
+        <iframe class="diagram-frame" src="diagrams/tools-lld.html" title="Tools & Sandbox LLD Diagram" loading="lazy"></iframe>
+      </div>
+
+      <h2>LLD Class &amp; Interface Contracts</h2>
+      <table>
+        <thead>
+          <tr><th>File &amp; Symbol</th><th>Responsibility</th><th>Key Methods &amp; Invariants</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>src/tools/sandbox.py</code><br><code>WorkspaceSandbox</code></td>
+            <td>Canonical workspace root confinement and ignore-directory filtering.</td>
+            <td><code>resolve_path(raw_path, *, must_exist=False, allow_root=True) -&gt; Path</code> resolves existing ancestors even for new files and raises <code>PathEscapeError</code> on <code>..</code> or symlink escapes.</td>
+          </tr>
+          <tr>
+            <td><code>src/tools/schema.py</code><br><code>ToolParameter</code> / <code>ToolSpec</code> / <code>BaseTool</code></td>
+            <td>Declarative parameter schemas, runtime type checks, and abstract tool contract.</td>
+            <td><code>ToolSpec.to_openai_schema()</code>; <code>validate_arguments()</code> enforces required/unknown keys, enum values, and rejects Python <code>bool</code> for <code>integer</code>/<code>number</code>.</td>
+          </tr>
+          <tr>
+            <td><code>src/tools/registry.py</code><br><code>ToolRegistry</code></td>
+            <td>Single-source-of-truth registry and exception-safe dispatcher.</td>
+            <td><code>register(tool)</code>, <code>to_openai_schemas()</code>, <code>dispatch(name, arguments) -&gt; ToolResult</code> (catches validation/escape errors into actionable failed <code>ToolResult</code>s).</td>
+          </tr>
+          <tr>
+            <td><code>src/tools/filesystem.py</code><br><code>ListDirTool</code>, <code>ReadFileTool</code>, <code>EditFileTool</code>, <code>WriteFileTool</code></td>
+            <td>Bounded workspace browsing, line-numbered reading, exact-match diffs, and file writes.</td>
+            <td><code>ReadFileTool</code> blocks binary files and caps at 250 lines / 24 KB; <code>EditFileTool</code> requires <code>count == 1</code> and returns unified diff; <code>WriteFileTool</code> caps at 256 KB.</td>
+          </tr>
+          <tr>
+            <td><code>src/tools/search.py</code><br><code>SearchCodeTool</code></td>
+            <td>Fast regex/literal code search across non-ignored files.</td>
+            <td>Uses <code>rg</code> when present on <code>PATH</code> with pure-Python <code>re</code> fallback; skips NUL-byte binaries and caps hits at <code>max_results</code>.</td>
+          </tr>
+          <tr>
+            <td><code>src/tools/shell.py</code><br><code>RunShellTool</code></td>
+            <td>Non-interactive bounded subprocess execution inside workspace root.</td>
+            <td>Injects <code>CI=true</code>, <code>GIT_TERMINAL_PROMPT=0</code>, <code>PAGER=cat</code>; kills entire process tree on timeout (<code>taskkill /F /T</code> on Windows, <code>os.killpg</code> on POSIX); head/tail output cap at 24 KB.</td>
+          </tr>
+          <tr>
+            <td><code>src/tools/factory.py</code><br><code>create_default_registry</code></td>
+            <td>Default composition root for the 6 developer tools.</td>
+            <td><code>create_default_registry(workspace_root, *, allow_shell=True, shell_timeout_s=30) -&gt; ToolRegistry</code>.</td>
+          </tr>
+        </tbody>
+      </table>
+    </main>
+  </div>
+</body>
+</html>

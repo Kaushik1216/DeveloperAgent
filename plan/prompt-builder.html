@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Prompt Builder Plan — Plan</title>
+  <link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="brand">Developer Agent</div>
+      <div class="brand-sub">Engineering Plan &amp; Tracker</div>
+      <div class="nav-section">Component Plans</div>
+      <ul class="nav-list">
+        <li><a href="index.html">Master Roadmap</a></li>
+        <li><a href="llm-client.html">Remote LLM Client</a></li>
+        <li><a href="react-loop.html">ReAct Loop &amp; State</a></li>
+        <li><a href="prompt-builder.html" class="active">Prompt Builder</a></li>
+        <li><a href="memory-management.html">Memory Management</a></li>
+        <li><a href="tools-execution.html">Tools &amp; Sandbox</a></li>
+        <li><a href="evaluation-harness.html">Evaluation Harness</a></li>
+      </ul>
+      <div class="nav-section">Cross Links</div>
+      <ul class="nav-list">
+        <li><a href="../docs/prompt-builder.html">Component Docs &rarr;</a></li>
+        <li><a href="../eval-data/index.html">Eval Data Registry</a></li>
+      </ul>
+    </aside>
+
+    <main class="main">
+      <div class="breadcrumbs"><a href="index.html">Plan</a> / Prompt Builder</div>
+      <h1>Plan: Prompt Builder &amp; Token Budgeter <span class="badge badge-done">Phase 3 Complete</span></h1>
+      <p class="lead">
+        Hand-crafted prompt assembly with stable prefix ordering (for remote KV-cache efficiency) and strict context budgeting.
+      </p>
+
+      <h2>Task Checklist</h2>
+      <table>
+        <thead>
+          <tr><th>ID</th><th>Task</th><th>Acceptance Criteria</th><th>Status</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>PRM-1</td>
+            <td>Author coding-agent system prompt (inspect &rarr; edit &rarr; verify workflow)</td>
+            <td>Explicit instructions on minimal diffs, running tests, and avoiding fabricated outputs (<code>src/prompt/templates.py</code>)</td>
+            <td><span class="badge badge-done">Done</span></td>
+          </tr>
+          <tr>
+            <td>PRM-2</td>
+            <td>Implement tool schema serializer (OpenAI JSON schema + text ReAct format)</td>
+            <td>Single source of truth from Tool Registry metadata (<code>src/prompt/serializer.py</code>)</td>
+            <td><span class="badge badge-done">Done</span></td>
+          </tr>
+          <tr>
+            <td>PRM-3</td>
+            <td>Implement environment snapshot builder (OS, cwd, tree depth=2)</td>
+            <td>Fast (&lt;50ms) and respects ignore rules (<code>src/prompt/snapshot.py</code>)</td>
+            <td><span class="badge badge-done">Done</span></td>
+          </tr>
+          <tr>
+            <td>PRM-4</td>
+            <td>Implement token counter &amp; budget enforcement before LLM dispatch</td>
+            <td>Triggers memory compaction if payload approaches <code>max_context_tokens</code> (<code>src/prompt/builder.py</code>)</td>
+            <td><span class="badge badge-done">Done</span></td>
+          </tr>
+        </tbody>
+      </table>
+    </main>
+  </div>
+</body>
+</html>

@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Memory Management — Docs</title>
+  <link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="brand">Developer Agent</div>
+      <div class="brand-sub">Zero-Framework Engineering Docs</div>
+      <div class="nav-section">Documentation</div>
+      <ul class="nav-list">
+        <li><a href="index.html">Architecture Overview</a></li>
+        <li><a href="llm-client.html">Remote LLM Client</a></li>
+        <li><a href="react-loop.html">ReAct Loop &amp; State</a></li>
+        <li><a href="prompt-builder.html">Prompt Builder</a></li>
+        <li><a href="memory-management.html" class="active">Memory Management</a></li>
+        <li><a href="tools-execution.html">Tools &amp; Sandbox</a></li>
+        <li><a href="evaluation-harness.html">Evaluation Harness</a></li>
+      </ul>
+      <div class="nav-section">Cross Links</div>
+      <ul class="nav-list">
+        <li><a href="../plan/memory-management.html">Component Plan &rarr;</a></li>
+        <li><a href="../plan/index.html">Master Roadmap</a></li>
+      </ul>
+    </aside>
+
+    <main class="main">
+      <div class="breadcrumbs"><a href="index.html">Docs</a> / Memory Management</div>
+      <h1>Memory &amp; Context Management <span class="badge badge-done">Implemented</span></h1>
+      <p class="lead">
+        Three-tier memory subsystem in <code>src/memory/</code> keeping multi-step trajectories bounded inside
+        remote self-hosted context limits while preserving 100% of raw outputs in an append-only audit store.
+      </p>
+
+      <h2>High-Level Sequence Diagram</h2>
+      <div class="diagram-panel">
+        <div class="diagram-header">
+          <strong>Raw Turn Recording, Prompt Projection &amp; Budget Compaction Sequence</strong>
+          <a href="diagrams/memory-sequence.html" target="_blank" rel="noopener">Open Interactive Diagram &#8599;</a>
+        </div>
+        <iframe class="diagram-frame" src="diagrams/memory-sequence.html" title="Memory Management High-Level Sequence Diagram" loading="lazy"></iframe>
+      </div>
+
+      <h2>Low-Level Design (LLD) Diagram</h2>
+      <div class="diagram-panel">
+        <div class="diagram-header">
+          <strong><code>src/memory/</code> Three-Tier Architecture LLD</strong>
+          <a href="diagrams/memory-lld.html" target="_blank" rel="noopener">Open Interactive Diagram &#8599;</a>
+        </div>
+        <iframe class="diagram-frame" src="diagrams/memory-lld.html" title="Memory Management LLD Diagram" loading="lazy"></iframe>
+      </div>
+
+      <h2>LLD Class &amp; Protocol Contracts</h2>
+      <table>
+        <thead>
+          <tr><th>File &amp; Symbol</th><th>Responsibility</th><th>Key Methods &amp; Invariants</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>src/memory/models.py</code><br><code>MemoryConfig</code> / <code>TurnRecord</code></td>
+            <td>Configuration and immutable-semantics raw turn payload.</td>
+            <td>Defaults: <code>rolling_window_turns=8</code>, <code>min_rolling_turns=2</code>, <code>max_observation_lines=160</code>, <code>max_observation_bytes=12000</code>, <code>evict_stale_reads=True</code>.</td>
+          </tr>
+          <tr>
+            <td><code>src/memory/models.py</code><br><code>PinnedFacts</code></td>
+            <td>Tier 1 memory: high-signal facts never evicted across the trajectory.</td>
+            <td>Tracks <code>task_prompt</code>, <code>modified_files</code>, <code>inspected_files</code>, <code>recent_failures</code> (bounded FIFO), and <code>notes</code>; renders via <code>render() -&gt; str</code>.</td>
+          </tr>
+          <tr>
+            <td><code>src/memory/store.py</code><br><code>TrajectoryStore</code></td>
+            <td>Append-only raw turn buffer optionally mirrored to JSONL on disk.</td>
+            <td><code>append(TurnRecord)</code> and <code>all_records() -&gt; tuple[TurnRecord, ...]</code>; never modified by prompt-view eviction or compaction.</td>
+          </tr>
+          <tr>
+            <td><code>src/memory/truncator.py</code><br><code>ObservationTruncator</code></td>
+            <td>Deterministic head+tail observation compressor.</td>
+            <td><code>truncate(text) -&gt; str</code> preserves head 45% (headers) and tail 55% (tracebacks/pytest summaries) with explicit line/byte omission markers.</td>
+          </tr>
+          <tr>
+            <td><code>src/memory/manager.py</code><br><code>MemoryManager</code> &amp; <code>CompactionSummarizer</code></td>
+            <td>Projects Tier 1/2/3 <code>MemorySnapshot</code> and executes progressive compaction.</td>
+            <td><code>record_turn(turn)</code> indexes file edits to mark earlier <code>read_file</code> turns stale; <code>build_snapshot()</code> splits records into Tier 3 compacted history + Tier 2 active turns; <code>compact_one_step()</code> shrinks rolling window or invokes optional <code>CompactionSummarizer</code>.</td>
+          </tr>
+        </tbody>
+      </table>
+    </main>
+  </div>
+</body>
+</html>

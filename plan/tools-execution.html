@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Tools &amp; Sandbox Plan — Plan</title>
+  <link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="brand">Developer Agent</div>
+      <div class="brand-sub">Engineering Plan &amp; Tracker</div>
+      <div class="nav-section">Component Plans</div>
+      <ul class="nav-list">
+        <li><a href="index.html">Master Roadmap</a></li>
+        <li><a href="llm-client.html">Remote LLM Client</a></li>
+        <li><a href="react-loop.html">ReAct Loop &amp; State</a></li>
+        <li><a href="prompt-builder.html">Prompt Builder</a></li>
+        <li><a href="memory-management.html">Memory Management</a></li>
+        <li><a href="tools-execution.html" class="active">Tools &amp; Sandbox</a></li>
+        <li><a href="evaluation-harness.html">Evaluation Harness</a></li>
+      </ul>
+      <div class="nav-section">Cross Links</div>
+      <ul class="nav-list">
+        <li><a href="../docs/tools-execution.html">Component Docs &rarr;</a></li>
+        <li><a href="../eval-data/index.html">Eval Data Registry</a></li>
+      </ul>
+    </aside>
+
+    <main class="main">
+      <div class="breadcrumbs"><a href="index.html">Plan</a> / Tools &amp; Sandbox</div>
+      <h1>Plan: Tool Registry &amp; Execution Sandbox <span class="badge badge-done">Phase 2 Complete</span></h1>
+      <p class="lead">
+        Implement reliable, path-confined filesystem, search, patch, and shell tools with deterministic error messages.
+      </p>
+
+      <h2>Task Checklist</h2>
+      <table>
+        <thead>
+          <tr><th>ID</th><th>Task</th><th>Acceptance Criteria</th><th>Status</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>TLS-1</td>
+            <td>Build central Tool Registry &amp; schema validator</td>
+            <td>Maps tool names to handlers, validates required/typed params (<code>src/tools/registry.py</code>, <code>schema.py</code>)</td>
+            <td><span class="badge badge-done">Done</span></td>
+          </tr>
+          <tr>
+            <td>TLS-2</td>
+            <td>Implement workspace path confinement helper</td>
+            <td>Rejects <code>..</code> traversal and symlink escapes outside repo root (<code>src/tools/sandbox.py</code>)</td>
+            <td><span class="badge badge-done">Done</span></td>
+          </tr>
+          <tr>
+            <td>TLS-3</td>
+            <td>Implement <code>list_dir</code>, <code>search_code</code>, and <code>read_file</code></td>
+            <td>Returns line-numbered snippets and respects output caps (<code>src/tools/filesystem.py</code>, <code>search.py</code>)</td>
+            <td><span class="badge badge-done">Done</span></td>
+          </tr>
+          <tr>
+            <td>TLS-4</td>
+            <td>Implement <code>edit_file</code> and <code>write_file</code></td>
+            <td>Enforces unique match on edits; reports clear mismatch diagnostics (<code>src/tools/filesystem.py</code>)</td>
+            <td><span class="badge badge-done">Done</span></td>
+          </tr>
+          <tr>
+            <td>TLS-5</td>
+            <td>Implement timeout-guarded <code>run_shell</code></td>
+            <td>Kills process tree on timeout, captures stdout/stderr + exit code (<code>src/tools/shell.py</code>)</td>
+            <td><span class="badge badge-done">Done</span></td>
+          </tr>
+        </tbody>
+      </table>
+    </main>
+  </div>
+</body>
+</html>

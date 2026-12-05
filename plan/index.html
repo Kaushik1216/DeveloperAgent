@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Master Plan &amp; Roadmap — Developer Agent</title>
+  <link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="brand">Developer Agent</div>
+      <div class="brand-sub">Engineering Plan &amp; Tracker</div>
+      <div class="nav-section">Component Plans</div>
+      <ul class="nav-list">
+        <li><a href="index.html" class="active">Master Roadmap</a></li>
+        <li><a href="llm-client.html">Remote LLM Client</a></li>
+        <li><a href="react-loop.html">ReAct Loop &amp; State</a></li>
+        <li><a href="prompt-builder.html">Prompt Builder</a></li>
+        <li><a href="memory-management.html">Memory Management</a></li>
+        <li><a href="tools-execution.html">Tools &amp; Sandbox</a></li>
+        <li><a href="evaluation-harness.html">Evaluation Harness</a></li>
+      </ul>
+      <div class="nav-section">Cross Links</div>
+      <ul class="nav-list">
+        <li><a href="../docs/index.html">Architecture Docs</a></li>
+        <li><a href="../eval-data/index.html">Eval Data Registry</a></li>
+      </ul>
+    </aside>
+
+    <main class="main">
+      <div class="breadcrumbs">Plan / Master Roadmap</div>
+      <h1>Master Implementation Plan <span class="badge badge-done">Core Agent Built</span></h1>
+      <p class="lead">
+        Tracks completed milestones, active tasks, open architectural decisions, and phased build order
+        for our zero-framework Developer Agent.
+      </p>
+
+      <div class="callout">
+        <strong>Locked Architecture &amp; Infrastructure:</strong>
+        <ul>
+          <li><strong>Runtime:</strong> Python + isolated <code>venv</code> (zero agent frameworks).</li>
+          <li><strong>Remote LLM:</strong> <code>gemma-4-31b-it-qat-w4a16-ct</code> served via vLLM on remote GPU server (endpoint &amp; host loaded from <code>.env</code>).</li>
+          <li><strong>Evaluation Dataset:</strong> <code>dataset/tasks.jsonl</code> (129 SWE tasks across 4 Python repos) located on remote storage.</li>
+        </ul>
+      </div>
+
+      <h2>Completed Tasks (Done)</h2>
+      <table>
+        <thead>
+          <tr><th>Task</th><th>Artifact</th><th>Status</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Lock runtime choice: Python + isolated <code>venv</code> (zero agent frameworks)</td>
+            <td><a href="../docs/index.html">docs/index.html</a></td>
+            <td><span class="badge badge-done">Done</span></td>
+          </tr>
+          <tr>
+            <td>Set up remote vLLM 31B QAT inference, <code>.env</code> config, &amp; live tool+thinking verification</td>
+            <td><code>scripts/start_vllm_31b.sh</code>, <code>scripts/smoke_test_llm.py</code></td>
+            <td><span class="badge badge-done">Done</span></td>
+          </tr>
+          <tr>
+            <td>Implement pure-Python <code>RemoteLLMClient</code> + unit tests (local &amp; remote <code>.venv</code>)</td>
+            <td><code>src/llm/client.py</code>, <code>tests/test_llm_client.py</code></td>
+            <td><span class="badge badge-done">Done</span></td>
+          </tr>
+          <tr>
+            <td>Implement sandboxed tools, registry, and path confinement + unit tests</td>
+            <td><code>src/tools/</code>, <code>tests/test_tools.py</code></td>
+            <td><span class="badge badge-done">Done</span></td>
+          </tr>
+          <tr>
+            <td>Implement three-tier memory manager, truncator, and append-only store + unit tests</td>
+            <td><code>src/memory/</code>, <code>tests/test_memory.py</code></td>
+            <td><span class="badge badge-done">Done</span></td>
+          </tr>
+          <tr>
+            <td>Implement 5-layer prompt builder, serializer, snapshot, and token budgeter + unit tests</td>
+            <td><code>src/prompt/</code>, <code>tests/test_prompt.py</code></td>
+            <td><span class="badge badge-done">Done</span></td>
+          </tr>
+          <tr>
+            <td>Implement ReAct loop, state machine, action parser, loop guard, and CLI + unit tests</td>
+            <td><code>src/agent/</code>, <code>tests/test_agent.py</code></td>
+            <td><span class="badge badge-done">Done</span></td>
+          </tr>
+          <tr>
+            <td>Implement evaluation harness (loader, git sandbox, runner, HTML/JSON reporter) + integration test</td>
+            <td><code>src/eval/</code>, <code>tests/test_eval.py</code></td>
+            <td><span class="badge badge-done">Done</span></td>
+          </tr>
+          <tr>
+            <td>Verify &amp; document evaluation dataset (129 tasks) on remote server</td>
+            <td><a href="../eval-data/index.html">eval-data/index.html</a></td>
+            <td><span class="badge badge-done">Done</span></td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h2>Phased Build Order</h2>
+      <table>
+        <thead>
+          <tr><th>Phase</th><th>Milestone</th><th>Components Involved</th><th>Status</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Phase 0</td>
+            <td>Requirements lock: eval dataset format, remote LLM server contract, language choice</td>
+            <td><a href="../eval-data/index.html">eval-data</a>, <a href="llm-client.html">llm-client</a></td>
+            <td><span class="badge badge-done">Done</span></td>
+          </tr>
+          <tr>
+            <td>Phase 1</td>
+            <td>Remote LLM transport + streaming SSE + health check + smoke test against server</td>
+            <td><a href="llm-client.html">Remote LLM Client</a></td>
+            <td><span class="badge badge-done">Done</span></td>
+          </tr>
+          <tr>
+            <td>Phase 2</td>
+            <td>Sandboxed file, search, diff-patch, and shell execution tools with unit tests</td>
+            <td><a href="tools-execution.html">Tools &amp; Sandbox</a></td>
+            <td><span class="badge badge-done">Done</span></td>
+          </tr>
+          <tr>
+            <td>Phase 3</td>
+            <td>Prompt builder, token budgeter, and three-tier memory manager</td>
+            <td><a href="prompt-builder.html">Prompt Builder</a>, <a href="memory-management.html">Memory</a></td>
+            <td><span class="badge badge-done">Done</span></td>
+          </tr>
+          <tr>
+            <td>Phase 4</td>
+            <td>ReAct loop, action parser, loop detection, and end-to-end single-task CLI</td>
+            <td><a href="react-loop.html">ReAct Loop</a></td>
+            <td><span class="badge badge-done">Done</span></td>
+          </tr>
+          <tr>
+            <td>Phase 5</td>
+            <td>Evaluation harness implementation complete; baseline benchmark run against remote dataset pending</td>
+            <td><a href="evaluation-harness.html">Evaluation Harness</a></td>
+            <td><span class="badge badge-pending">EVL-4 Pending</span></td>
+          </tr>
+        </tbody>
+      </table>
+    </main>
+  </div>
+</body>
+</html>

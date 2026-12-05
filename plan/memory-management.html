@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Memory Management Plan — Plan</title>
+  <link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="brand">Developer Agent</div>
+      <div class="brand-sub">Engineering Plan &amp; Tracker</div>
+      <div class="nav-section">Component Plans</div>
+      <ul class="nav-list">
+        <li><a href="index.html">Master Roadmap</a></li>
+        <li><a href="llm-client.html">Remote LLM Client</a></li>
+        <li><a href="react-loop.html">ReAct Loop &amp; State</a></li>
+        <li><a href="prompt-builder.html">Prompt Builder</a></li>
+        <li><a href="memory-management.html" class="active">Memory Management</a></li>
+        <li><a href="tools-execution.html">Tools &amp; Sandbox</a></li>
+        <li><a href="evaluation-harness.html">Evaluation Harness</a></li>
+      </ul>
+      <div class="nav-section">Cross Links</div>
+      <ul class="nav-list">
+        <li><a href="../docs/memory-management.html">Component Docs &rarr;</a></li>
+        <li><a href="../eval-data/index.html">Eval Data Registry</a></li>
+      </ul>
+    </aside>
+
+    <main class="main">
+      <div class="breadcrumbs"><a href="index.html">Plan</a> / Memory Management</div>
+      <h1>Plan: Memory &amp; Context Management <span class="badge badge-done">Phase 3 Complete</span></h1>
+      <p class="lead">
+        Ensure multi-step debugging trajectories stay coherent inside fixed self-hosted context limits without losing critical file/error facts.
+      </p>
+
+      <h2>Task Checklist</h2>
+      <table>
+        <thead>
+          <tr><th>ID</th><th>Task</th><th>Acceptance Criteria</th><th>Status</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>MEM-1</td>
+            <td>Implement raw append-only trajectory store + prompt-view projection</td>
+            <td>Disk logs retain 100% of raw tool outputs while prompt view stays bounded (<code>src/memory/store.py</code>)</td>
+            <td><span class="badge badge-done">Done</span></td>
+          </tr>
+          <tr>
+            <td>MEM-2</td>
+            <td>Implement deterministic head+tail observation truncator</td>
+            <td>Caps single observations by lines &amp; bytes while preserving error tails (<code>src/memory/truncator.py</code>)</td>
+            <td><span class="badge badge-done">Done</span></td>
+          </tr>
+          <tr>
+            <td>MEM-3</td>
+            <td>Implement stale file-read eviction &amp; pinned facts tracker</td>
+            <td>Tracks modified files and replaces superseded reads with 1-line stubs (<code>src/memory/manager.py</code>)</td>
+            <td><span class="badge badge-done">Done</span></td>
+          </tr>
+          <tr>
+            <td>MEM-4</td>
+            <td>Implement sliding-window + optional LLM summarization fallback</td>
+            <td>Keeps total prompt tokens under budget via <code>compact_one_step()</code> &amp; <code>CompactionSummarizer</code></td>
+            <td><span class="badge badge-done">Done</span></td>
+          </tr>
+        </tbody>
+      </table>
+    </main>
+  </div>
+</body>
+</html>
