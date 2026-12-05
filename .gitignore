@@ -4,9 +4,12 @@ __pycache__/
 *.pyc
 logs/
 results/
+jobs/
 .pytest_cache/
 eval-data/dataset/
 *.visual-check.*
+frontend/node_modules/
+frontend/dist/
 
 # Secrets & remote server configuration
 .env
