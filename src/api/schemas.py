@@ -1,0 +1,90 @@
+"""Pydantic request and response schemas for the Developer Agent FastAPI backend."""
+
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+
+class TaskSelectionItem(BaseModel):
+    """Single task entry selected from the catalog or defined as a custom workspace task."""
+
+    task_key: str = Field(..., min_length=1, description="Standard task key (e.g. task_1) or custom ID.")
+    instance_id: str = Field(default="", description="Canonical dataset instance_id.")
+    repo: str = Field(default="", description="Repository slug.")
+    problem_statement: str = Field(default="", description="Optional problem prompt override.")
+    workspace_path: str | None = Field(
+        default=None,
+        description="Optional local repository path to run the agent directly on.",
+    )
+
+
+class CreateJobRequest(BaseModel):
+    """Request body for creating and launching a disk-backed agent job."""
+
+    name: str = Field(default="", description="Human-readable job label.")
+    tasks: list[TaskSelectionItem] = Field(..., min_length=1)
+    max_steps: int = Field(default=25, ge=1, le=100)
+    mode: Literal["native", "text_react"] = "native"
+    use_tunnel: bool = False
+    verify_tests: bool = True
+
+
+class LLMConfigDTO(BaseModel):
+    """Editable remote LLM, vLLM serving, and SSH tunnel configuration."""
+
+    llm_base_url: str = "http://127.0.0.1:8002/v1"
+    llm_model: str = "gemma-4-31b-it-qat-w4a16-ct"
+    llm_api_key: str = "none"
+    llm_max_context_tokens: int = Field(default=32768, ge=1024, le=262144)
+    llm_max_output_tokens: int = Field(default=4096, ge=128, le=65536)
+    llm_temperature: float = Field(default=0.0, ge=0.0, le=2.0)
+    llm_enable_thinking: bool = True
+
+    vllm_host: str = "127.0.0.1"
+    vllm_port: int = Field(default=8002, ge=1, le=65535)
+    vllm_served_model_name: str = "gemma-4-31b-it-qat-w4a16-ct"
+    vllm_max_model_len: int = Field(default=32768, ge=1024, le=262144)
+    vllm_gpu_memory_utilization: float = Field(default=0.85, ge=0.1, le=0.98)
+    vllm_gpu_id: str = ""
+    vllm_tmux_session: str = "vllm_gemma4_31b"
+
+    remote_ssh_host: str = ""
+    remote_ssh_user: str = ""
+    remote_project_dir: str = ""
+    remote_conda_bin: str = ""
+    remote_model_path: str = ""
+    remote_log_dir: str = ""
+    tunnel_local_port: int = Field(default=8002, ge=1, le=65535)
+    tunnel_remote_port: int = Field(default=8002, ge=1, le=65535)
+
+
+class RemoteVLLMStartRequest(BaseModel):
+    """Optional GPU override when starting remote vLLM inference from the UI."""
+
+    gpu_id: str | None = Field(default=None, description="Optional GPU index (auto-picks idlest if empty).")
+
+
+class RemoteControlResult(BaseModel):
+    """Outcome of a tunnel or remote vLLM lifecycle command."""
+
+    ok: bool
+    action: str
+    message: str
+    stdout: str = ""
+    stderr: str = ""
+
+
+class LLMStatusResponse(BaseModel):
+    """Live health and connectivity status for local tunnel and remote vLLM."""
+
+    tunnel_managed: bool
+    tunnel_running: bool
+    tunnel_url: str
+    local_port_open: bool
+    llm_reachable: bool
+    served_models: list[str] = Field(default_factory=list)
+    remote_tmux_active: bool | None = None
+    gpu_summary: str = ""
+    error: str | None = None
