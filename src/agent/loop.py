@@ -8,7 +8,15 @@ from typing import Any, Callable, Protocol
 
 from src.memory.manager import MemoryManager
 from src.memory.models import MemoryConfig, TurnRecord
-from src.prompt.builder import PromptBuilder, PromptConfig
+from src.observability.models import (
+    LLMResponseTrace,
+    MemoryTrace,
+    PromptTrace,
+    StepTraceEvent,
+    ToolExecutionTrace,
+)
+from src.observability.sink import StepTraceSink
+from src.prompt.builder import BuiltPrompt, PromptBuilder, PromptConfig
 from src.prompt.snapshot import EnvironmentSnapshotBuilder
 from src.tools.registry import ToolRegistry
 
@@ -63,6 +71,7 @@ class ReactAgent:
         config: AgentConfig | None = None,
         prompt_builder: PromptBuilder | None = None,
         on_step: Callable[[StepRecord], None] | None = None,
+        trace_sink: StepTraceSink | None = None,
     ) -> None:
         """Wire dependencies into ReactAgent, building an initial PromptBuilder if omitted.
 
@@ -75,6 +84,7 @@ class ReactAgent:
         self.parser = ActionParser(self.registry)
         self.loop_detector = LoopDetector(self.config.loop_guard)
         self.on_step = on_step
+        self.trace_sink = trace_sink
 
         # Reuse injected PromptBuilder (e.g. custom TokenEstimator) or build default from repo snapshot.
         if prompt_builder is not None:
@@ -92,13 +102,16 @@ class ReactAgent:
         task_prompt: str,
         *,
         task_id: str = "adhoc-task",
+        job_id: str = "adhoc-job",
         trajectory_path: str | Path | None = None,
         memory: MemoryManager | None = None,
+        trace_sink: StepTraceSink | None = None,
     ) -> AgentState:
         """Execute the Think -> Parse -> Guard -> Act -> Observe loop until terminal state.
 
         Exists as the main state-machine driver enforcing step, parse, and stall bounds.
         """
+        active_sink = trace_sink if trace_sink is not None else self.trace_sink
         state = AgentState(
             task_id=task_id,
             user_prompt=task_prompt,
@@ -129,9 +142,11 @@ class ReactAgent:
                 max_steps=state.max_steps,
             )
 
-            response, llm_err = self._call_llm_with_overflow_recovery(
-                built.messages,
-                built.tools,
+            # Capture memory snapshot only when observability sink is attached.
+            mem_before = self._capture_memory_trace(mem) if active_sink is not None else None
+
+            response, effective_built, llm_err = self._call_llm_with_overflow_recovery(
+                built,
                 task_prompt=task_prompt,
                 memory=mem,
                 step_index=state.step_index,
@@ -141,6 +156,24 @@ class ReactAgent:
             if llm_err is not None:
                 state.status = AgentStatus.ERROR
                 state.failure_reason = llm_err
+                # Emit an observability error step so failed LLM calls remain visible in UI/disk.
+                if active_sink is not None and mem_before is not None:
+                    mem_after = self._capture_memory_trace(mem)
+                    active_sink.emit_step(
+                        StepTraceEvent(
+                            job_id=job_id,
+                            task_id=task_id,
+                            step_index=state.step_index + 1,
+                            action_kind="llm_error",
+                            status=state.status.value,
+                            prompt=self._capture_prompt_trace(effective_built),
+                            memory_before=mem_before,
+                            memory_after=mem_after,
+                            llm_response=LLMResponseTrace(),
+                            parse_error=llm_err,
+                            token_totals=state.token_totals.to_dict(),
+                        )
+                    )
                 break
             assert response is not None
 
@@ -148,33 +181,51 @@ class ReactAgent:
             state.token_totals.add_turn(response.usage, response.latency_ms, response.ttft_ms)
 
             parsed = self.parser.parse(response)
-            self._handle_parsed_action(
+            tool_traces = self._handle_parsed_action(
                 state=state,
                 mem=mem,
                 parsed=parsed,
                 response=response,
-                estimated_prompt_tokens=built.estimated_tokens,
+                estimated_prompt_tokens=effective_built.estimated_tokens,
             )
+            # Emit full step observability snapshot when sink is configured.
+            if active_sink is not None and mem_before is not None:
+                mem_after = self._capture_memory_trace(mem)
+                active_sink.emit_step(
+                    StepTraceEvent(
+                        job_id=job_id,
+                        task_id=task_id,
+                        step_index=state.step_index,
+                        action_kind=parsed.kind.value if state.status != AgentStatus.STALLED else "stall",
+                        status=state.status.value,
+                        prompt=self._capture_prompt_trace(effective_built),
+                        memory_before=mem_before,
+                        memory_after=mem_after,
+                        llm_response=self._capture_llm_response_trace(response),
+                        tool_executions=tool_traces,
+                        parse_error=parsed.error_message if parsed.kind == ActionKind.PARSE_ERROR else None,
+                        token_totals=state.token_totals.to_dict(),
+                    )
+                )
 
         return state
 
     def _call_llm_with_overflow_recovery(
         self,
-        messages: list[dict[str, Any]],
-        tools: list[dict[str, Any]] | None,
+        built: BuiltPrompt,
         *,
         task_prompt: str,
         memory: MemoryManager,
         step_index: int,
         max_steps: int,
-    ) -> tuple[LLMResponseLike | None, str | None]:
+    ) -> tuple[LLMResponseLike | None, BuiltPrompt, str | None]:
         """Call the LLM and retry once after emergency compaction on ContextOverflowError.
 
         Exists as a safety net when actual server BPE tokens slightly exceed heuristic estimates.
         """
         try:
-            resp = self.llm_client.chat(messages=messages, tools=tools)
-            return resp, None
+            resp = self.llm_client.chat(messages=built.messages, tools=built.tools)
+            return resp, built, None
         except Exception as exc:
             # Trigger emergency memory compaction once if the server reports max_model_len overflow.
             if _is_context_overflow_error(exc) and memory.compact_one_step():
@@ -186,10 +237,10 @@ class ReactAgent:
                 )
                 try:
                     resp = self.llm_client.chat(messages=rebuilt.messages, tools=rebuilt.tools)
-                    return resp, None
+                    return resp, rebuilt, None
                 except Exception as retry_exc:
-                    return None, f"LLM call failed after compaction: {type(retry_exc).__name__}: {retry_exc}"
-            return None, f"LLM call failed: {type(exc).__name__}: {exc}"
+                    return None, rebuilt, f"LLM call failed after compaction: {type(retry_exc).__name__}: {retry_exc}"
+            return None, built, f"LLM call failed: {type(exc).__name__}: {exc}"
 
     def _handle_parsed_action(
         self,
@@ -199,7 +250,7 @@ class ReactAgent:
         parsed: ParsedAction,
         response: LLMResponseLike,
         estimated_prompt_tokens: int,
-    ) -> None:
+    ) -> list[ToolExecutionTrace]:
         """Apply parsed final answer, parse-error feedback, or guarded tool execution to state.
 
         Exists to isolate state-transition branching from the outer ReAct loop.
@@ -207,6 +258,7 @@ class ReactAgent:
         usage = response.usage or {}
         prompt_tok = int(usage.get("prompt_tokens", 0) or 0)
         comp_tok = int(usage.get("completion_tokens", 0) or 0)
+        tool_traces: list[ToolExecutionTrace] = []
 
         # Final answer completes the run cleanly without executing any further tools.
         if parsed.kind == ActionKind.FINAL_ANSWER:
@@ -225,7 +277,7 @@ class ReactAgent:
             self._emit_step(step)
             state.status = AgentStatus.COMPLETED
             state.final_answer = parsed.final_answer
-            return
+            return tool_traces
 
         # Feed malformed-output diagnostics back to memory up to max_consecutive_parse_errors.
         if parsed.kind == ActionKind.PARSE_ERROR:
@@ -263,7 +315,7 @@ class ReactAgent:
                     f"Aborted after {state.consecutive_parse_errors} consecutive parse errors: "
                     f"{parsed.error_message}"
                 )
-            return
+            return tool_traces
 
         # Reset parse-error counter as soon as the model emits valid tool call(s).
         state.consecutive_parse_errors = 0
@@ -294,9 +346,21 @@ class ReactAgent:
                 )
                 state.steps.append(step)
                 self._emit_step(step)
+                tool_traces.append(
+                    ToolExecutionTrace(
+                        tool_name=call.name,
+                        tool_call_id=call.id,
+                        arguments=dict(call.arguments),
+                        success=False,
+                        output="",
+                        error=guard.message,
+                        loop_decision=guard.decision.value,
+                        loop_nudge=guard.message,
+                    )
+                )
                 state.status = AgentStatus.STALLED
                 state.failure_reason = guard.message
-                return
+                return tool_traces
 
             tool_result = self.registry.dispatch(call.name, call.arguments)
             obs_text = tool_result.to_observation_text()
@@ -338,6 +402,79 @@ class ReactAgent:
             )
             state.steps.append(step)
             self._emit_step(step)
+            tool_traces.append(
+                ToolExecutionTrace(
+                    tool_name=call.name,
+                    tool_call_id=call.id,
+                    arguments=dict(call.arguments),
+                    success=tool_result.success,
+                    output=tool_result.output,
+                    error=tool_result.error,
+                    metadata=dict(tool_result.metadata),
+                    duration_ms=tool_result.duration_ms,
+                    loop_decision=guard.decision.value,
+                    loop_nudge=nudge_text,
+                )
+            )
+        return tool_traces
+
+    @staticmethod
+    def _capture_prompt_trace(built: BuiltPrompt) -> PromptTrace:
+        """Snapshot BuiltPrompt into an immutable PromptTrace for observability."""
+        return PromptTrace(
+            messages=list(built.messages),
+            tools=list(built.tools) if built.tools is not None else None,
+            estimated_tokens=built.estimated_tokens,
+            input_budget=built.input_budget,
+            compactions_triggered=built.compactions_triggered,
+            within_budget=built.within_budget,
+        )
+
+    @staticmethod
+    def _capture_memory_trace(mem: MemoryManager) -> MemoryTrace:
+        """Snapshot MemoryManager's 3-tier view and pinned facts for observability."""
+        snap = mem.build_snapshot()
+        return MemoryTrace(
+            working_memory_text=snap.working_memory_text,
+            active_turns=[
+                {
+                    "step_index": t.step_index,
+                    "tool_name": t.tool_name,
+                    "tool_arguments": dict(t.tool_arguments),
+                    "observation": t.observation,
+                    "evicted": t.evicted,
+                    "is_parse_feedback": t.is_parse_feedback,
+                }
+                for t in snap.active_turns
+            ],
+            total_raw_turns=snap.total_raw_turns,
+            compacted_turn_count=snap.compacted_turn_count,
+            modified_files=list(mem.pinned.modified_files),
+            inspected_files=list(mem.pinned.inspected_files),
+            recent_failures=list(mem.pinned.recent_failures),
+        )
+
+    @staticmethod
+    def _capture_llm_response_trace(response: LLMResponseLike) -> LLMResponseTrace:
+        """Normalize an LLMResponseLike into a JSON-serializable LLMResponseTrace."""
+        return LLMResponseTrace(
+            content=response.content,
+            reasoning_content=response.reasoning_content,
+            tool_calls=[
+                {
+                    "id": tc.id,
+                    "name": tc.name,
+                    "arguments_raw": tc.arguments_raw,
+                    "arguments": tc.arguments,
+                    "parse_error": tc.parse_error,
+                }
+                for tc in (response.tool_calls or [])
+            ],
+            finish_reason=response.finish_reason,
+            usage=dict(response.usage or {}),
+            latency_ms=response.latency_ms,
+            ttft_ms=response.ttft_ms,
+        )
 
     def _emit_step(self, step: StepRecord) -> None:
         """Forward completed StepRecord to optional live telemetry callback."""
