@@ -1,0 +1,190 @@
+export type ViewKey = "tasks" | "jobs" | "observability" | "llm";
+
+export interface CatalogTask {
+  task_key: string;
+  instance_id: string;
+  repo: string;
+  base_commit: string;
+  problem_statement: string;
+  created_at: string;
+  has_local_spec: boolean;
+  has_local_snapshot: boolean;
+}
+
+export interface TaskSelectionItem {
+  task_key: string;
+  instance_id?: string;
+  repo?: string;
+  problem_statement?: string;
+  workspace_path?: string | null;
+}
+
+export interface CreateJobPayload {
+  name: string;
+  tasks: TaskSelectionItem[];
+  max_steps: number;
+  mode: "native" | "text_react";
+  use_tunnel: boolean;
+  verify_tests: boolean;
+}
+
+export interface TaskRunRecord {
+  task_folder: string;
+  task_key: string;
+  instance_id: string;
+  repo: string;
+  problem_statement: string;
+  status: "PENDING" | "RUNNING" | "COMPLETED" | "FAILED";
+  agent_status: string;
+  steps_count: number;
+  token_totals: {
+    prompt_tokens?: number;
+    completion_tokens?: number;
+    total_tokens?: number;
+    total_latency_ms?: number;
+    avg_ttft_ms?: number | null;
+  };
+  final_answer: string;
+  failure_reason: string | null;
+  generated_patch: string;
+  verification: {
+    passed: boolean;
+    patch_applied: boolean;
+    test_patch_applied: boolean;
+    exit_code: number | null;
+    error: string | null;
+    output: string;
+  } | null;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
+export interface JobManifest {
+  job_id: string;
+  name: string;
+  status: "QUEUED" | "RUNNING" | "COMPLETED" | "PARTIAL_FAILED" | "FAILED";
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+  max_steps: number;
+  mode: string;
+  use_tunnel: boolean;
+  verify_tests: boolean;
+  tasks: TaskRunRecord[];
+}
+
+export interface PromptTrace {
+  messages: Array<Record<string, unknown>>;
+  tools: Array<Record<string, unknown>> | null;
+  estimated_tokens: number;
+  input_budget: number;
+  compactions_triggered: number;
+  within_budget: boolean;
+}
+
+export interface MemoryTrace {
+  working_memory_text: string;
+  active_turns: Array<{
+    step_index: number;
+    tool_name: string | null;
+    tool_arguments: Record<string, unknown>;
+    observation: string;
+    evicted: boolean;
+    is_parse_feedback: boolean;
+  }>;
+  total_raw_turns: number;
+  compacted_turn_count: number;
+  modified_files: string[];
+  inspected_files: string[];
+  recent_failures: string[];
+}
+
+export interface LLMResponseTrace {
+  content: string;
+  reasoning_content: string | null;
+  tool_calls: Array<{
+    id: string;
+    name: string;
+    arguments_raw: string;
+    arguments: Record<string, unknown> | null;
+    parse_error: string | null;
+  }>;
+  finish_reason: string;
+  usage: Record<string, number>;
+  latency_ms: number;
+  ttft_ms: number | null;
+}
+
+export interface ToolExecutionTrace {
+  tool_name: string;
+  tool_call_id: string;
+  arguments: Record<string, unknown>;
+  success: boolean;
+  output: string;
+  error: string | null;
+  metadata: Record<string, unknown>;
+  duration_ms: number;
+  loop_decision: string;
+  loop_nudge: string | null;
+}
+
+export interface StepTraceEvent {
+  job_id: string;
+  task_id: string;
+  step_index: number;
+  timestamp_utc: string;
+  action_kind: string;
+  status: string;
+  parse_error: string | null;
+  token_totals: Record<string, unknown>;
+  prompt: PromptTrace;
+  memory_before: MemoryTrace;
+  memory_after: MemoryTrace;
+  llm_response: LLMResponseTrace;
+  tool_executions: ToolExecutionTrace[];
+}
+
+export interface LLMConfigDTO {
+  llm_base_url: string;
+  llm_model: string;
+  llm_api_key: string;
+  llm_max_context_tokens: number;
+  llm_max_output_tokens: number;
+  llm_temperature: number;
+  llm_enable_thinking: boolean;
+  vllm_host: string;
+  vllm_port: number;
+  vllm_served_model_name: string;
+  vllm_max_model_len: number;
+  vllm_gpu_memory_utilization: number;
+  vllm_gpu_id: string;
+  vllm_tmux_session: string;
+  remote_ssh_host: string;
+  remote_ssh_user: string;
+  remote_project_dir: string;
+  remote_conda_bin: string;
+  remote_model_path: string;
+  remote_log_dir: string;
+  tunnel_local_port: number;
+  tunnel_remote_port: number;
+}
+
+export interface LLMStatusResponse {
+  tunnel_managed: boolean;
+  tunnel_running: boolean;
+  tunnel_url: string;
+  local_port_open: boolean;
+  llm_reachable: boolean;
+  served_models: string[];
+  remote_tmux_active: boolean | null;
+  gpu_summary: string;
+  error: string | null;
+}
+
+export interface RemoteControlResult {
+  ok: boolean;
+  action: string;
+  message: string;
+  stdout: string;
+  stderr: string;
+}
