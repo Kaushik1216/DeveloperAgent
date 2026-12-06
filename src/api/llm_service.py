@@ -35,6 +35,7 @@ class RemoteLLMService:
     """
 
     _ENV_KEY_MAP: tuple[tuple[str, str], ...] = (
+        ("LLM_MODE", "llm_mode"),
         ("LLM_BASE_URL", "llm_base_url"),
         ("LLM_MODEL", "llm_model"),
         ("LLM_API_KEY", "llm_api_key"),
@@ -83,7 +84,10 @@ class RemoteLLMService:
     def get_config(self) -> LLMConfigDTO:
         """Load current ``.env`` and environment settings into ``LLMConfigDTO``."""
         load_dotenv(self.dotenv_path)
+        raw_mode = os.getenv("LLM_MODE", "remote_vllm").strip().lower()
+        llm_mode = "openai_compatible" if raw_mode == "openai_compatible" else "remote_vllm"
         return LLMConfigDTO(
+            llm_mode=llm_mode,
             llm_base_url=os.getenv("LLM_BASE_URL", "http://127.0.0.1:8002/v1"),
             llm_model=os.getenv("LLM_MODEL", "gemma-4-31b-it-qat-w4a16-ct"),
             llm_api_key=os.getenv("LLM_API_KEY", "none"),
@@ -157,10 +161,11 @@ class RemoteLLMService:
     def get_status(self, *, probe_remote_ssh: bool = False) -> LLMStatusResponse:
         """Check local port, ``/v1/models`` health, and optionally remote tmux/GPU status."""
         cfg = self.get_config()
+        is_openai_compat = cfg.llm_mode == "openai_compatible"
         bind_host = os.getenv("TUNNEL_BIND_HOST", "127.0.0.1")
-        port_open = is_port_open(bind_host, cfg.tunnel_local_port, timeout_s=0.4)
-        tunnel_running = self._tunnel.is_running() if self._tunnel is not None else False
-        tunnel_url = f"http://{bind_host}:{cfg.tunnel_local_port}/v1"
+        port_open = False if is_openai_compat else is_port_open(bind_host, cfg.tunnel_local_port, timeout_s=0.4)
+        tunnel_running = False if is_openai_compat else (self._tunnel.is_running() if self._tunnel is not None else False)
+        tunnel_url = cfg.llm_base_url if is_openai_compat else f"http://{bind_host}:{cfg.tunnel_local_port}/v1"
 
         llm_reachable = False
         served_models: list[str] = []
@@ -169,6 +174,7 @@ class RemoteLLMService:
         try:
             with RemoteLLMClient(
                 LLMConfig(
+                    llm_mode=cfg.llm_mode,
                     base_url=cfg.llm_base_url,
                     api_key=cfg.llm_api_key,
                     model=cfg.llm_model,
@@ -184,14 +190,16 @@ class RemoteLLMService:
 
         remote_tmux: bool | None = None
         gpu_summary = ""
-        if probe_remote_ssh:
+        if probe_remote_ssh and not is_openai_compat:
             remote_tmux, gpu_summary, ssh_err = self._probe_remote_host(cfg)
             if ssh_err and not error:
                 error = ssh_err
 
         return LLMStatusResponse(
-            tunnel_managed=self._tunnel is not None,
-            tunnel_running=tunnel_running or port_open,
+            llm_mode=cfg.llm_mode,
+            llm_base_url=cfg.llm_base_url,
+            tunnel_managed=False if is_openai_compat else self._tunnel is not None,
+            tunnel_running=False if is_openai_compat else (tunnel_running or port_open),
             tunnel_url=tunnel_url,
             local_port_open=port_open,
             llm_reachable=llm_reachable,

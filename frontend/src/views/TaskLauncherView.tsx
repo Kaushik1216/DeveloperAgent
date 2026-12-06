@@ -1,16 +1,18 @@
 import React, { useMemo, useState } from "react";
 import { apiClient } from "../api/client";
-import type { CatalogTask, JobManifest, TaskSelectionItem } from "../types/api";
+import type { CatalogTask, JobManifest, LLMMode, TaskSelectionItem } from "../types/api";
 
 interface TaskLauncherViewProps {
   tasks: CatalogTask[];
   repos: string[];
+  llmMode?: LLMMode;
   onJobCreated: (job: JobManifest) => void;
 }
 
 export const TaskLauncherView: React.FC<TaskLauncherViewProps> = ({
   tasks,
   repos,
+  llmMode = "remote_vllm",
   onJobCreated,
 }) => {
   const [search, setSearch] = useState("");
@@ -96,7 +98,7 @@ export const TaskLauncherView: React.FC<TaskLauncherViewProps> = ({
         tasks: allTasks,
         max_steps: maxSteps,
         mode,
-        use_tunnel: useTunnel,
+        use_tunnel: llmMode === "openai_compatible" ? false : useTunnel,
         verify_tests: verifyTests,
       });
       setSelectedKeys([]);
@@ -322,14 +324,20 @@ export const TaskLauncherView: React.FC<TaskLauncherViewProps> = ({
                 </div>
               </div>
 
-              <label className="row-gap" style={{ fontSize: "0.84rem", cursor: "pointer" }}>
-                <input
-                  type="checkbox"
-                  checked={useTunnel}
-                  onChange={(e) => setUseTunnel(e.target.checked)}
-                />
-                <span>Open SSH tunnel automatically during job execution</span>
-              </label>
+              {llmMode === "openai_compatible" ? (
+                <div style={{ fontSize: "0.82rem", color: "var(--text-muted)" }}>
+                  OpenAI-compatible API mode active — jobs connect directly to <code>LLM_BASE_URL</code> without an SSH tunnel.
+                </div>
+              ) : (
+                <label className="row-gap" style={{ fontSize: "0.84rem", cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    checked={useTunnel}
+                    onChange={(e) => setUseTunnel(e.target.checked)}
+                  />
+                  <span>Open SSH tunnel automatically during job execution</span>
+                </label>
+              )}
 
               <label className="row-gap" style={{ fontSize: "0.84rem", cursor: "pointer" }}>
                 <input

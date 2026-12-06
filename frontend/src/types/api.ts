@@ -174,6 +174,8 @@ export interface LLMConfigDTO {
 }
 
 export interface LLMStatusResponse {
+  llm_mode?: LLMMode;
+  llm_base_url?: string;
   tunnel_managed: boolean;
   tunnel_running: boolean;
   tunnel_url: string;

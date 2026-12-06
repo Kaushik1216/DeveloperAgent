@@ -9,11 +9,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import httpx
 from fastapi.testclient import TestClient
 
 from src.agent import AgentConfig, AgentStatus, ReactAgent
 from src.api import RemoteLLMService, create_app
 from src.jobs import JobDiskStore, JobManager, JobStatus, TaskCatalogService
+from src.llm import LLMConfig, RemoteLLMClient
 from src.observability import (
     CompositeTraceSink,
     DiskStepTraceSink,
@@ -312,3 +314,97 @@ def test_fastapi_tasks_jobs_steps_and_llm_endpoints(tmp_path: Path, monkeypatch:
         stop_res = client.post("/api/llm/remote/stop").json()
         assert stop_res["ok"] is True
         assert any("stop_vllm_31b.sh" in cmd[-1] for cmd in ssh_commands)
+
+
+def test_openai_compatible_mode_persistence_status_and_payload(tmp_path: Path, monkeypatch: Any) -> None:
+    monkeypatch.setenv("LLM_MODE", "remote_vllm")
+    monkeypatch.setenv("LLM_BASE_URL", "http://127.0.0.1:18999/v1")
+    monkeypatch.setenv("LLM_API_KEY", "none")
+    monkeypatch.setenv("LLM_MODEL", "gpt-4o")
+
+    dotenv_path = tmp_path / ".env"
+    dotenv_path.write_text(
+        "LLM_BASE_URL=http://127.0.0.1:18999/v1\nLLM_MODEL=gpt-4o\n",
+        encoding="utf-8",
+    )
+
+    ssh_calls: list[list[str]] = []
+
+    def fail_if_ssh_called(cmd: list[str], timeout_s: float) -> subprocess.CompletedProcess[str]:
+        ssh_calls.append(cmd)
+        raise AssertionError("SSH should not be invoked in openai_compatible mode")
+
+    llm_service = RemoteLLMService(dotenv_path=dotenv_path, ssh_runner=fail_if_ssh_called)
+    app = create_app(llm_service=llm_service, frontend_dist_dir=tmp_path / "no_dist")
+
+    with TestClient(app) as client:
+        cfg = client.get("/api/llm/config").json()
+        assert cfg["llm_mode"] == "remote_vllm"
+
+        cfg["llm_mode"] = "openai_compatible"
+        cfg["llm_base_url"] = "https://api.example.com/v1"
+        cfg["llm_api_key"] = "sk-test-123"
+        cfg["llm_model"] = "gpt-4o"
+
+        saved = client.put("/api/llm/config", json=cfg)
+        assert saved.status_code == 200
+        saved_json = saved.json()
+        assert saved_json["llm_mode"] == "openai_compatible"
+        assert saved_json["llm_api_key"] == "sk-test-123"
+        assert saved_json["llm_base_url"] == "https://api.example.com/v1"
+
+        # Confirm persisted in .env and preserved on subsequent GET.
+        env_text = dotenv_path.read_text(encoding="utf-8")
+        assert "LLM_MODE=openai_compatible" in env_text
+        assert "LLM_API_KEY=sk-test-123" in env_text
+        assert client.get("/api/llm/config").json()["llm_mode"] == "openai_compatible"
+
+        # Status check in openai_compatible mode skips SSH probing and reports configured base URL.
+        status_res = client.get("/api/llm/status?probe_remote=true")
+        assert status_res.status_code == 200
+        status_json = status_res.json()
+        assert status_json["llm_mode"] == "openai_compatible"
+        assert status_json["llm_base_url"] == "https://api.example.com/v1"
+        assert status_json["tunnel_running"] is False
+        assert ssh_calls == []
+
+    # Verify RemoteLLMClient omits vLLM-specific chat_template_kwargs in openai_compatible mode.
+    captured_payloads: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_payloads.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    with RemoteLLMClient(
+        LLMConfig(
+            llm_mode="openai_compatible",
+            base_url="https://api.example.com/v1",
+            api_key="sk-test-123",
+            model="gpt-4o",
+            stream=False,
+        ),
+        transport=transport,
+    ) as compat_client:
+        compat_client.chat([{"role": "user", "content": "hi"}])
+
+    with RemoteLLMClient(
+        LLMConfig(
+            llm_mode="remote_vllm",
+            base_url="http://127.0.0.1:8002/v1",
+            api_key="none",
+            model="gemma-4-31b-it-qat-w4a16-ct",
+            stream=False,
+        ),
+        transport=transport,
+    ) as vllm_client:
+        vllm_client.chat([{"role": "user", "content": "hi"}])
+
+    assert "chat_template_kwargs" not in captured_payloads[0]
+    assert "chat_template_kwargs" in captured_payloads[1]

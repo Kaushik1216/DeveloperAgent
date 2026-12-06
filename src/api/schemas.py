@@ -86,6 +86,8 @@ class RemoteControlResult(BaseModel):
 class LLMStatusResponse(BaseModel):
     """Live health and connectivity status for local tunnel and remote vLLM."""
 
+    llm_mode: Literal["remote_vllm", "openai_compatible"] = "remote_vllm"
+    llm_base_url: str = ""
     tunnel_managed: bool
     tunnel_running: bool
     tunnel_url: str

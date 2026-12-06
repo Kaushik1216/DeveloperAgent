@@ -73,6 +73,7 @@ export const App: React.FC = () => {
           <TaskLauncherView
             tasks={tasks}
             repos={repos}
+            llmMode={llmStatus?.llm_mode ?? "remote_vllm"}
             onJobCreated={(job) => {
               setJobs((prev) => [job, ...prev]);
               setSelectedJobId(job.job_id);

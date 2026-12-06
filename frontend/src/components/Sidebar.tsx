@@ -27,7 +27,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       pill: runningJobs > 0 ? `${runningJobs} live` : String(jobCount),
     },
     { key: "observability", label: "Step Observability" },
-    { key: "llm", label: "Remote LLM & Config" },
+    { key: "llm", label: "LLM & Config" },
   ];
 
   return (
@@ -59,16 +59,26 @@ export const Sidebar: React.FC<SidebarProps> = ({
       <div className="sidebar-footer">
         <div className="row-between">
           <span className="mono" style={{ fontSize: "0.75rem", color: "var(--text-muted)" }}>
+            LLM Mode
+          </span>
+          <span className="badge badge-run">
+            {llmStatus?.llm_mode === "openai_compatible" ? "OPENAI-COMPAT" : "REMOTE vLLM"}
+          </span>
+        </div>
+        <div className="row-between">
+          <span className="mono" style={{ fontSize: "0.75rem", color: "var(--text-muted)" }}>
             LLM Endpoint
           </span>
           <StatusBadge status={llmStatus?.llm_reachable ? "REACHABLE" : "OFFLINE"} />
         </div>
-        <div className="row-between">
-          <span className="mono" style={{ fontSize: "0.75rem", color: "var(--text-muted)" }}>
-            SSH Tunnel
-          </span>
-          <StatusBadge status={llmStatus?.tunnel_running ? "ACTIVE" : "OFFLINE"} />
-        </div>
+        {llmStatus?.llm_mode !== "openai_compatible" && (
+          <div className="row-between">
+            <span className="mono" style={{ fontSize: "0.75rem", color: "var(--text-muted)" }}>
+              SSH Tunnel
+            </span>
+            <StatusBadge status={llmStatus?.tunnel_running ? "ACTIVE" : "OFFLINE"} />
+          </div>
+        )}
         {llmStatus?.served_models?.length ? (
           <div className="mono" style={{ fontSize: "0.72rem", color: "var(--accent)", wordBreak: "break-all" }}>
             {llmStatus.served_models[0]}
