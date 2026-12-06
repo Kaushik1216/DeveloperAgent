@@ -32,8 +32,14 @@ class CreateJobRequest(BaseModel):
 
 
 class LLMConfigDTO(BaseModel):
-    """Editable remote LLM, vLLM serving, and SSH tunnel configuration."""
+    """Editable remote LLM, vLLM serving, and SSH tunnel configuration.
 
+    Two modes are supported:
+    - ``remote_vllm``: full SSH tunnel + remote vLLM tmux lifecycle (original behavior)
+    - ``openai_compatible``: direct OpenAI-compatible API endpoint (base URL + API key only)
+    """
+
+    llm_mode: Literal["remote_vllm", "openai_compatible"] = "remote_vllm"
     llm_base_url: str = "http://127.0.0.1:8002/v1"
     llm_model: str = "gemma-4-31b-it-qat-w4a16-ct"
     llm_api_key: str = "none"
@@ -42,6 +48,7 @@ class LLMConfigDTO(BaseModel):
     llm_temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     llm_enable_thinking: bool = True
 
+    # Remote vLLM / SSH fields (used only when llm_mode == "remote_vllm")
     vllm_host: str = "127.0.0.1"
     vllm_port: int = Field(default=8002, ge=1, le=65535)
     vllm_served_model_name: str = "gemma-4-31b-it-qat-w4a16-ct"

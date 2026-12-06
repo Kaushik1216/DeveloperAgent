@@ -144,7 +144,10 @@ export interface StepTraceEvent {
   tool_executions: ToolExecutionTrace[];
 }
 
+export type LLMMode = "remote_vllm" | "openai_compatible";
+
 export interface LLMConfigDTO {
+  llm_mode: LLMMode;
   llm_base_url: string;
   llm_model: string;
   llm_api_key: string;
@@ -152,6 +155,7 @@ export interface LLMConfigDTO {
   llm_max_output_tokens: number;
   llm_temperature: number;
   llm_enable_thinking: boolean;
+  // Remote vLLM / SSH fields (used only when llm_mode === "remote_vllm")
   vllm_host: string;
   vllm_port: number;
   vllm_served_model_name: string;

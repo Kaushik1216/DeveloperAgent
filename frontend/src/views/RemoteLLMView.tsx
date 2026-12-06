@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { apiClient } from "../api/client";
 import { StatusBadge } from "../components/StatusBadge";
-import type { LLMConfigDTO, LLMStatusResponse } from "../types/api";
+import type { LLMConfigDTO, LLMMode, LLMStatusResponse } from "../types/api";
 
 interface RemoteLLMViewProps {
   status: LLMStatusResponse | null;
@@ -40,7 +40,7 @@ export const RemoteLLMView: React.FC<RemoteLLMViewProps> = ({ status, onStatusRe
   useEffect(() => {
     apiClient
       .getLLMConfig()
-      .then(setConfig)
+      .then((cfg) => setConfig({ ...cfg, llm_mode: cfg.llm_mode || "remote_vllm" }))
       .catch((err) => {
         setActionStates((prev) => ({
           ...prev,
@@ -145,7 +145,9 @@ export const RemoteLLMView: React.FC<RemoteLLMViewProps> = ({ status, onStatusRe
         <div>
           <h1 className="page-title">Remote LLM Inference &amp; Config</h1>
           <p className="page-subtitle">
-            Control SSH port-forwarding, start/stop remote vLLM inference, and edit <code>.env</code> model parameters.
+            {config?.llm_mode === "openai_compatible"
+              ? "Use an OpenAI-compatible API endpoint (base URL + API key). No SSH tunnel or remote vLLM required."
+              : "Control SSH port-forwarding, start/stop remote vLLM inference, and edit <code>.env</code> model parameters."}
           </p>
         </div>
         <div className="row-gap">
@@ -284,6 +286,26 @@ export const RemoteLLMView: React.FC<RemoteLLMViewProps> = ({ status, onStatusRe
           </div>
           {resultBox("save")}
 
+          <div style={{ marginBottom: "1rem", paddingBottom: "1rem", borderBottom: "1px solid var(--glass-border)" }}>
+            <label className="field-label" style={{ marginBottom: "0.5rem", display: "block" }}>
+              LLM Mode
+            </label>
+            <select
+              className="select-glass mono"
+              style={{ maxWidth: "280px" }}
+              value={config.llm_mode}
+              onChange={(e) => setConfig({ ...config, llm_mode: e.target.value as LLMMode })}
+            >
+              <option value="remote_vllm">Remote vLLM (SSH tunnel + tmux)</option>
+              <option value="openai_compatible">OpenAI-Compatible API (URL + API key only)</option>
+            </select>
+            <p style={{ fontSize: "0.75rem", color: "var(--text-muted)", marginTop: "0.35rem" }}>
+              {config.llm_mode === "openai_compatible"
+                ? "Configure base URL and API key below. SSH/vLLM fields are hidden."
+                : "Full remote vLLM control with SSH tunnel, GPU selection, and tmux session management."}
+            </p>
+          </div>
+
           <div className="form-grid">
             <div>
               <label className="field-label">LLM_BASE_URL</label>
@@ -348,8 +370,11 @@ export const RemoteLLMView: React.FC<RemoteLLMViewProps> = ({ status, onStatusRe
                 <option value="false">false</option>
               </select>
             </div>
-            <div>
-              <label className="field-label">REMOTE_SSH_HOST</label>
+
+            {config.llm_mode === "remote_vllm" && (
+              <>
+                <div>
+                  <label className="field-label">REMOTE_SSH_HOST</label>
               <input
                 className="input-glass mono"
                 value={config.remote_ssh_host}
@@ -425,6 +450,8 @@ export const RemoteLLMView: React.FC<RemoteLLMViewProps> = ({ status, onStatusRe
                 onChange={(e) => setConfig({ ...config, vllm_tmux_session: e.target.value })}
               />
             </div>
+              </>
+            )}
           </div>
         </form>
       )}
