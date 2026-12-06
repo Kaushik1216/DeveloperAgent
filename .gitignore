@@ -6,7 +6,7 @@ logs/
 results/
 jobs/
 .pytest_cache/
-eval-data/dataset/
+eval-data/
 *.visual-check.*
 frontend/node_modules/
 frontend/dist/
