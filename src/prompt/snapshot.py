@@ -21,9 +21,15 @@ class EnvironmentSnapshot:
 
     def render(self) -> str:
         """Format the environment snapshot as a concise Layer 2 prompt block."""
+        shell_hint = (
+            "Windows cmd.exe (use dir, type, where, or python -c; avoid Unix-only commands like ls)"
+            if self.os_name.lower().startswith("windows")
+            else "POSIX sh"
+        )
         return (
             "Environment Snapshot:\n"
             f"- OS: {self.os_name}\n"
+            f"- Shell: {shell_hint}\n"
             f"- Python: {self.python_version}\n"
             f"- Workspace: {self.workspace_name}\n"
             f"- Repository Tree (depth<=2):\n{self.tree_text}"
@@ -61,39 +67,56 @@ class EnvironmentSnapshotBuilder:
         )
 
     def _build_tree(self, root: Path) -> str:
-        """Render a sorted, ignore-filtered directory tree capped at ``max_entries``."""
-        lines: list[str] = []
+        """Render a breadth-first capped, ignore-filtered directory tree up to ``max_depth``."""
+        selected: set[Path] = set()
         truncated = False
+        level_dirs: list[Path] = [root]
 
-        def _walk(current: Path, depth: int, indent: str) -> None:
-            """Recursively collect tree entries up to ``self.max_depth``."""
-            nonlocal truncated
-            # Stop descending when capped, past max_depth, or non-directory.
-            if truncated or depth > self.max_depth or not current.is_dir():
-                return
+        # Collect entries level-by-level (BFS) so one large directory never hides sibling top-level dirs.
+        for depth in range(1, self.max_depth + 1):
+            next_dirs: list[Path] = []
+            for parent in level_dirs:
+                try:
+                    entries = sorted(
+                        parent.iterdir(),
+                        key=lambda p: (not p.is_dir(), p.name.lower()),
+                    )
+                except OSError:
+                    continue
+
+                for entry in entries:
+                    if entry.name in self.ignore_dirs:
+                        continue
+                    if len(selected) >= self.max_entries:
+                        truncated = True
+                        break
+                    selected.add(entry)
+                    if entry.is_dir() and depth < self.max_depth:
+                        next_dirs.append(entry)
+                if truncated:
+                    break
+            if truncated or not next_dirs:
+                break
+            level_dirs = next_dirs
+
+        # Render the BFS-selected paths in standard indented hierarchy order.
+        lines: list[str] = []
+
+        def _render_selected(current: Path, indent: str) -> None:
             try:
                 entries = sorted(
-                    current.iterdir(),
+                    (p for p in current.iterdir() if p in selected),
                     key=lambda p: (not p.is_dir(), p.name.lower()),
                 )
             except OSError:
                 return
-
             for entry in entries:
-                # Skip .git, __pycache__, .venv, and build artifacts.
-                if entry.name in self.ignore_dirs:
-                    continue
-                # Bound initial snapshot size so large monorepos do not bloat Layer 2.
-                if len(lines) >= self.max_entries:
-                    truncated = True
-                    return
                 is_dir = entry.is_dir()
                 lines.append(f"{indent}{entry.name}{'/' if is_dir else ''}")
-                # Descend into subdirectories within depth budget.
-                if is_dir and depth < self.max_depth:
-                    _walk(entry, depth + 1, indent + "  ")
+                if is_dir:
+                    _render_selected(entry, indent + "  ")
 
-        _walk(root, 1, "  ")
+        _render_selected(root, "  ")
         # Return explicit placeholder for empty workspaces.
         if not lines:
             return "  (empty)"

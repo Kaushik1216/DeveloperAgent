@@ -31,6 +31,22 @@ def test_environment_snapshot_respects_ignore_and_depth(tmp_path: Path) -> None:
     assert "README.md" in rendered
 
 
+def test_environment_snapshot_bfs_preserves_top_level_dirs(tmp_path: Path) -> None:
+    (tmp_path / "docs_src").mkdir()
+    for i in range(20):
+        (tmp_path / "docs_src" / f"ex_{i:02d}").mkdir()
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
+
+    # Small max_entries cap should still keep top-level siblings visible via BFS collection.
+    snap = EnvironmentSnapshotBuilder(max_depth=2, max_entries=8).build(tmp_path)
+    rendered = snap.render()
+    assert "Shell:" in rendered
+    assert "docs_src/" in rendered
+    assert "scripts/" in rendered
+    assert "pyproject.toml" in rendered
+
+
 def test_tool_schema_serializer_supports_openai_and_text_react(tmp_path: Path) -> None:
     reg = create_default_registry(tmp_path)
     openai_tools = ToolSchemaSerializer.to_openai_tools(reg)
