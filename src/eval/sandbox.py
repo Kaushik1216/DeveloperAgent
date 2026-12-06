@@ -7,6 +7,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
@@ -112,11 +113,17 @@ class TaskWorkspaceManager:
         self.use_docker = use_docker
         self.docker_manager = DockerSandboxManager(docker_config) if use_docker else None
 
-    def resolve_snapshot_path(self, repo_slug: str) -> Path:
-        """Locate the local snapshot directory for ``repo_slug`` across naming conventions.
+    def resolve_snapshot_path(self, repo_slug: str, instance_id: str | None = None) -> Path:
+        """Locate the local snapshot (``.tgz`` archive or directory) for a task.
 
-        Exists because snapshots may be stored as ``org__repo``, ``org_repo``, or ``repo``.
+        Exists because snapshots may be stored as ``<instance_id>.tgz`` or ``org__repo`` directories.
         """
+        if instance_id:
+            for ext in (".tgz", ".tar.gz"):
+                archive = self.snapshots_dir / f"{instance_id}{ext}"
+                if archive.is_file():
+                    return archive
+
         candidates = [
             self.snapshots_dir / repo_slug.replace("/", "__"),
             self.snapshots_dir / repo_slug.replace("/", "_"),
@@ -128,7 +135,7 @@ class TaskWorkspaceManager:
             if cand.exists() and cand.is_dir():
                 return cand
         raise FileNotFoundError(
-            f"No snapshot found for repo '{repo_slug}' under '{self.snapshots_dir}'."
+            f"No snapshot found for repo '{repo_slug}' (instance_id={instance_id}) under '{self.snapshots_dir}'."
         )
 
     @contextmanager
@@ -137,7 +144,7 @@ class TaskWorkspaceManager:
 
         Exists so agent edits never leak across tasks or mutate the source snapshot.
         """
-        source = self.resolve_snapshot_path(task.repo)
+        source = self.resolve_snapshot_path(task.repo, instance_id=task.instance_id)
         temp_root = Path(tempfile.mkdtemp(prefix="devagent_task_"))
         workspace = temp_root / "repo"
         try:
@@ -168,7 +175,7 @@ class TaskWorkspaceManager:
         """
         if self.docker_manager is None:
             raise RuntimeError("TaskWorkspaceManager was initialized with use_docker=False.")
-        source = self.resolve_snapshot_path(task.repo)
+        source = self.resolve_snapshot_path(task.repo, instance_id=task.instance_id)
         container_id = self.docker_manager.start_container(name_prefix="devagent_task")
         try:
             self.docker_manager.copy_snapshot_to_container(container_id, source, task.base_commit)
@@ -200,7 +207,7 @@ class TaskWorkspaceManager:
         if self.use_docker:
             return self._verify_patch_docker(task, agent_patch)
 
-        source = self.resolve_snapshot_path(task.repo)
+        source = self.resolve_snapshot_path(task.repo, instance_id=task.instance_id)
         temp_root = Path(tempfile.mkdtemp(prefix="devagent_verify_"))
         verify_dir = temp_root / "repo"
         try:
@@ -293,7 +300,7 @@ class TaskWorkspaceManager:
     def _verify_patch_docker(self, task: EvalTask, agent_patch: str) -> VerificationResult:
         """Verify ``agent_patch`` + ``task.test_patch`` inside a fresh Docker container."""
         assert self.docker_manager is not None
-        source = self.resolve_snapshot_path(task.repo)
+        source = self.resolve_snapshot_path(task.repo, instance_id=task.instance_id)
         container_id = self.docker_manager.start_container(name_prefix="devagent_verify")
         try:
             self.docker_manager.copy_snapshot_to_container(container_id, source, task.base_commit)
@@ -357,8 +364,13 @@ class TaskWorkspaceManager:
             self.docker_manager.stop_container(container_id)
 
     def _prepare_clean_copy(self, source: Path, dest: Path, base_commit: str) -> None:
-        """Copy snapshot directory to ``dest`` and reset git state to ``base_commit`` or ``HEAD``."""
-        shutil.copytree(source, dest, symlinks=True)
+        """Copy or extract snapshot to ``dest`` and reset git state to ``base_commit`` or ``HEAD``."""
+        if source.is_file() and source.name.endswith((".tgz", ".tar.gz")):
+            dest.mkdir(parents=True, exist_ok=True)
+            with tarfile.open(source, "r:gz") as tf:
+                tf.extractall(dest, filter="data")
+        else:
+            shutil.copytree(source, dest, symlinks=True)
         if not (dest / ".git").exists():
             return
         # Ignore POSIX executable-bit diffs when tarball snapshots are extracted on Windows.

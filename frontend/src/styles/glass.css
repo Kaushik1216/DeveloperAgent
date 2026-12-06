@@ -295,6 +295,32 @@ body,
   color: #a7f3d0;
 }
 
+.btn-outline {
+  background: rgba(30, 41, 59, 0.4);
+  border-color: rgba(255, 255, 255, 0.25);
+  color: var(--text);
+}
+
+.btn-outline:hover:not(:disabled) {
+  border-color: var(--glass-border-hover);
+  background: rgba(30, 41, 59, 0.55);
+}
+
+.spinner {
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  border: 2px solid rgba(255, 255, 255, 0.25);
+  border-top-color: var(--text);
+  border-radius: 50%;
+  animation: spin 0.8s linear infinite;
+  margin-right: 0.4rem;
+}
+
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
+
 .pill-btn {
   padding: 0.36rem 0.72rem;
   border-radius: 999px;

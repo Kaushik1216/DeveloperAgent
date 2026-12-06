@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import { apiClient } from "../api/client";
 import { StatusBadge } from "../components/StatusBadge";
 import type { LLMConfigDTO, LLMStatusResponse } from "../types/api";
@@ -8,48 +8,135 @@ interface RemoteLLMViewProps {
   onStatusRefresh: (probeRemote?: boolean) => Promise<void>;
 }
 
+type ActionKey =
+  | "check_health"
+  | "probe_remote"
+  | "start_tunnel"
+  | "stop_tunnel"
+  | "start_vllm"
+  | "stop_vllm"
+  | "save";
+
+interface ActionState {
+  running: boolean;
+  result: { ok: boolean; text: string } | null;
+}
+
 export const RemoteLLMView: React.FC<RemoteLLMViewProps> = ({ status, onStatusRefresh }) => {
   const [config, setConfig] = useState<LLMConfigDTO | null>(null);
   const [gpuOverride, setGpuOverride] = useState("");
-  const [busy, setBusy] = useState<string | null>(null);
-  const [banner, setBanner] = useState<{ ok: boolean; text: string } | null>(null);
+  const [actionStates, setActionStates] = useState<Record<ActionKey, ActionState>>({
+    check_health: { running: false, result: null },
+    probe_remote: { running: false, result: null },
+    start_tunnel: { running: false, result: null },
+    stop_tunnel: { running: false, result: null },
+    start_vllm: { running: false, result: null },
+    stop_vllm: { running: false, result: null },
+    save: { running: false, result: null },
+  });
+
+  const isAnyBusy = Object.values(actionStates).some((s) => s.running);
 
   useEffect(() => {
     apiClient
       .getLLMConfig()
       .then(setConfig)
-      .catch((err) => setBanner({ ok: false, text: String(err) }));
+      .catch((err) => {
+        setActionStates((prev) => ({
+          ...prev,
+          check_health: { ...prev.check_health, result: { ok: false, text: String(err) } },
+        }));
+      });
   }, []);
 
-  const runAction = async (label: string, fn: () => Promise<{ ok: boolean; message: string }>) => {
-    setBusy(label);
-    setBanner(null);
-    try {
-      const res = await fn();
-      setBanner({ ok: res.ok, text: res.message });
+  const runAction = useCallback(
+    async (
+      key: ActionKey,
+      fn: () => Promise<{ ok: boolean; message: string }>,
+      refreshAfter = false
+    ) => {
+      setActionStates((prev) => ({ ...prev, [key]: { running: true, result: null } }));
+      try {
+        const res = await fn();
+        setActionStates((prev) => ({
+          ...prev,
+          [key]: { running: false, result: { ok: res.ok, text: res.message } },
+        }));
+        if (refreshAfter) {
+          await onStatusRefresh(false);
+        }
+      } catch (err) {
+        setActionStates((prev) => ({
+          ...prev,
+          [key]: {
+            running: false,
+            result: {
+              ok: false,
+              text: err instanceof Error ? err.message : String(err),
+            },
+          },
+        }));
+      }
+    },
+    [onStatusRefresh]
+  );
+
+  const handleCheckHealth = useCallback(async () => {
+    await runAction("check_health", async () => {
       await onStatusRefresh(false);
-    } catch (err) {
-      setBanner({ ok: false, text: err instanceof Error ? err.message : String(err) });
-    } finally {
-      setBusy(null);
-    }
-  };
+      return { ok: true, message: "Health check completed" };
+    }, true);
+  }, [onStatusRefresh, runAction]);
+
+  const handleProbeRemote = useCallback(async () => {
+    await runAction("probe_remote", async () => {
+      await onStatusRefresh(true);
+      return { ok: true, message: "Remote probe completed" };
+    }, true);
+  }, [onStatusRefresh, runAction]);
 
   const handleSaveConfig = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!config) return;
-    setBusy("save");
-    setBanner(null);
-    try {
+    await runAction("save", async () => {
       const saved = await apiClient.updateLLMConfig(config);
       setConfig(saved);
-      setBanner({ ok: true, text: "Saved LLM, vLLM, and SSH tunnel settings to .env." });
-      await onStatusRefresh(false);
-    } catch (err) {
-      setBanner({ ok: false, text: err instanceof Error ? err.message : String(err) });
-    } finally {
-      setBusy(null);
-    }
+      return { ok: true, message: "Saved LLM, vLLM, and SSH tunnel settings to .env." };
+    });
+  };
+
+  const btnLabel = (key: ActionKey, idle: string, busyText: string) => {
+    const st = actionStates[key];
+    if (st.running) return <><span className="spinner" /> {busyText}</>;
+    return idle;
+  };
+
+  const resultBox = (key: ActionKey) => {
+    const st = actionStates[key];
+    if (!st.result) return null;
+    const color = st.result.ok
+      ? "rgba(52,211,153,0.15)"
+      : "rgba(251,113,133,0.15)";
+    const textColor = st.result.ok ? "#a7f3d0" : "#fda4af";
+    const icon = st.result.ok ? "✓" : "✗";
+    return (
+      <div
+        className="result-box"
+        style={{
+          borderColor: color,
+          color: textColor,
+          marginTop: "0.5rem",
+          padding: "0.55rem 0.75rem",
+          borderRadius: "6px",
+          border: "1px dashed",
+          fontSize: "0.82rem",
+          background: "rgba(0,0,0,0.25)",
+        }}
+      >
+        <span style={{ marginRight: "0.4rem", fontWeight: "bold" }}>{icon}</span>
+        {st.result.text}
+      </div>
+    );
   };
 
   return (
@@ -64,34 +151,24 @@ export const RemoteLLMView: React.FC<RemoteLLMViewProps> = ({ status, onStatusRe
         <div className="row-gap">
           <button
             type="button"
-            className="btn"
-            disabled={busy !== null}
-            onClick={() => onStatusRefresh(false)}
+            className="btn btn-outline"
+            disabled={isAnyBusy}
+            onClick={handleCheckHealth}
           >
-            Check Health
+            {btnLabel("check_health", "Check Health", "Checking…")}
           </button>
           <button
             type="button"
-            className="btn"
-            disabled={busy !== null}
-            onClick={() => onStatusRefresh(true)}
+            className="btn btn-outline"
+            disabled={isAnyBusy}
+            onClick={handleProbeRemote}
           >
-            Probe Remote GPU &amp; tmux
+            {btnLabel("probe_remote", "Probe Remote GPU &amp; tmux", "Probing…")}
           </button>
+          {resultBox("check_health")}
+          {resultBox("probe_remote")}
         </div>
       </div>
-
-      {banner && (
-        <div
-          className="alert-banner"
-          style={{
-            borderColor: banner.ok ? "rgba(52,211,153,0.45)" : "rgba(251,113,133,0.45)",
-            color: banner.ok ? "#a7f3d0" : "#fda4af",
-          }}
-        >
-          {banner.text}
-        </div>
-      )}
 
       <div className="grid-cards">
         <div className="glass-card">
@@ -102,23 +179,31 @@ export const RemoteLLMView: React.FC<RemoteLLMViewProps> = ({ status, onStatusRe
           <div className="mono" style={{ fontSize: "0.84rem", marginTop: "0.4rem" }}>
             {status?.tunnel_url || "http://127.0.0.1:8002/v1"}
           </div>
+          <div style={{ marginTop: "0.35rem", fontSize: "0.78rem", color: "var(--text-muted)" }}>
+            Local port: {status?.local_port_open ? "open" : "closed"}
+            {status?.error && ` · ${status.error}`}
+          </div>
           <div className="row-gap" style={{ marginTop: "0.85rem" }}>
             <button
               type="button"
               className="btn btn-success"
-              disabled={busy !== null}
-              onClick={() => runAction("start_tunnel", () => apiClient.startTunnel())}
+              disabled={isAnyBusy}
+              onClick={() =>
+                runAction("start_tunnel", () => apiClient.startTunnel(), true)
+              }
             >
-              {busy === "start_tunnel" ? "Starting..." : "Start Tunnel"}
+              {btnLabel("start_tunnel", "Start Tunnel", "Starting tunnel…")}
             </button>
             <button
               type="button"
               className="btn btn-danger"
-              disabled={busy !== null}
-              onClick={() => runAction("stop_tunnel", () => apiClient.stopTunnel())}
+              disabled={isAnyBusy}
+              onClick={() => runAction("stop_tunnel", () => apiClient.stopTunnel(), true)}
             >
-              Stop Tunnel
+              {btnLabel("stop_tunnel", "Stop Tunnel", "Stopping…")}
             </button>
+            {resultBox("start_tunnel")}
+            {resultBox("stop_tunnel")}
           </div>
         </div>
 
@@ -158,25 +243,34 @@ export const RemoteLLMView: React.FC<RemoteLLMViewProps> = ({ status, onStatusRe
             <button
               type="button"
               className="btn btn-primary"
-              disabled={busy !== null}
-              onClick={() => runAction("start_vllm", () => apiClient.startRemoteVLLM(gpuOverride))}
+              disabled={isAnyBusy}
+              onClick={() =>
+                runAction("start_vllm", () => apiClient.startRemoteVLLM(gpuOverride), true)
+              }
             >
-              {busy === "start_vllm" ? "Starting..." : "Start vLLM"}
+              {btnLabel("start_vllm", "Start vLLM", "Starting vLLM…")}
             </button>
             <button
               type="button"
               className="btn btn-danger"
-              disabled={busy !== null}
-              onClick={() => runAction("stop_vllm", () => apiClient.stopRemoteVLLM())}
+              disabled={isAnyBusy}
+              onClick={() => runAction("stop_vllm", () => apiClient.stopRemoteVLLM(), true)}
             >
-              Stop vLLM
+              {btnLabel("stop_vllm", "Stop vLLM", "Stopping…")}
             </button>
+            {resultBox("start_vllm")}
+            {resultBox("stop_vllm")}
+            {status?.gpu_summary && (
+              <div style={{ marginTop: "0.65rem" }}>
+                <div className="field-label" style={{ fontSize: "0.78rem", marginBottom: "0.35rem" }}>
+                  GPU Summary (nvidia-smi)
+                </div>
+                <pre className="code-block" style={{ margin: 0, fontSize: "0.78rem" }}>
+                  {status.gpu_summary}
+                </pre>
+              </div>
+            )}
           </div>
-          {status?.gpu_summary && (
-            <pre className="code-block" style={{ marginTop: "0.65rem" }}>
-              {status.gpu_summary}
-            </pre>
-          )}
         </div>
       </div>
 
@@ -184,10 +278,11 @@ export const RemoteLLMView: React.FC<RemoteLLMViewProps> = ({ status, onStatusRe
         <form className="glass-card" onSubmit={handleSaveConfig}>
           <div className="row-between" style={{ marginBottom: "1rem" }}>
             <strong>Runtime &amp; .env Configuration</strong>
-            <button type="submit" className="btn btn-primary" disabled={busy !== null}>
-              {busy === "save" ? "Saving..." : "Save Configuration"}
+            <button type="submit" className="btn btn-primary" disabled={isAnyBusy}>
+              {btnLabel("save", "Save Configuration", "Saving…")}
             </button>
           </div>
+          {resultBox("save")}
 
           <div className="form-grid">
             <div>

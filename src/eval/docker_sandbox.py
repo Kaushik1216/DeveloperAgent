@@ -172,20 +172,33 @@ class DockerSandboxManager:
     def copy_snapshot_to_container(
         self,
         container_id: str,
-        snapshot_dir: Path,
+        snapshot_path: Path,
         base_commit: str,
     ) -> None:
-        """Copy ``snapshot_dir`` into ``/workspace`` in the container without mutating the source."""
-        source = Path(snapshot_dir).resolve()
-        if not source.is_dir():
-            raise FileNotFoundError(f"Snapshot directory not found: {source}")
-
-        # Copy contents of snapshot_dir into /workspace inside the container.
-        _run_docker(
-            ["cp", f"{source}/.", f"{container_id}:{self.config.container_workspace}"],
-            timeout_s=120.0,
-            check=True,
-        )
+        """Copy ``snapshot_path`` (directory or ``.tgz`` archive) into ``/workspace`` without mutating source."""
+        source = Path(snapshot_path).resolve()
+        if source.is_file() and source.name.endswith((".tgz", ".tar.gz")):
+            _run_docker(
+                ["cp", str(source), f"{container_id}:/tmp/snapshot.tgz"],
+                timeout_s=180.0,
+                check=True,
+            )
+            code, out, err = self.exec_in_container(
+                container_id,
+                "tar -xzf /tmp/snapshot.tgz -C /workspace && rm -f /tmp/snapshot.tgz",
+                timeout_s=180,
+            )
+            if code != 0:
+                raise RuntimeError(f"Failed to extract snapshot archive in container: {err or out}")
+        elif source.is_dir():
+            # Copy contents of snapshot_dir into /workspace inside the container.
+            _run_docker(
+                ["cp", f"{source}/.", f"{container_id}:{self.config.container_workspace}"],
+                timeout_s=120.0,
+                check=True,
+            )
+        else:
+            raise FileNotFoundError(f"Snapshot path not found or unsupported: {source}")
 
         # Normalize git state at base_commit (or HEAD fallback) inside the container.
         setup_script = (

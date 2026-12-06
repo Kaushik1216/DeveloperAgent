@@ -1,5 +1,5 @@
-# Environments & caches
 .venv/
+# Environments & caches
 __pycache__/
 *.pyc
 logs/
