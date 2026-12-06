@@ -184,6 +184,14 @@ def test_search_code_python_fallback_and_caps(tmp_path: Path) -> None:
     assert not bad_re.success
     assert "Invalid regular expression" in (bad_re.error or "")
 
+    # Ensure stringified "null"/"none" globs from LLM tool calls do not match literal filenames.
+    null_glob_res = searcher.execute(pattern="needle_one", glob="null")
+    assert null_glob_res.success
+    assert "a.py:2:needle_one" in null_glob_res.output
+
+    spec_validated = searcher.spec.validate_arguments({"pattern": "needle_one", "glob": "null"})
+    assert spec_validated["glob"] is None
+
 
 def test_run_shell_success_env_and_timeout(tmp_path: Path) -> None:
     sandbox = WorkspaceSandbox(tmp_path)

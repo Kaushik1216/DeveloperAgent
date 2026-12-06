@@ -108,12 +108,18 @@ class SearchCodeTool(BaseTool):
 
         target = self._sandbox.resolve_path(path, must_exist=True)
         cap = max(1, min(int(max_results or self._default_max_results), 200))
+        # Guard direct execute() callers against empty or stringified null globs.
+        clean_glob = (
+            None
+            if glob is None or glob.strip().lower() in {"", "null", "none"}
+            else glob.strip()
+        )
 
         # Prefer ripgrep for large repos, falling back to pure Python when absent.
         hits, truncated = (
-            self._search_with_rg(pattern, target, glob, cap)
+            self._search_with_rg(pattern, target, clean_glob, cap)
             if self._rg_bin is not None
-            else self._search_python(compiled, target, glob, cap)
+            else self._search_python(compiled, target, clean_glob, cap)
         )
 
         # Return a clear non-error message when zero lines matched.

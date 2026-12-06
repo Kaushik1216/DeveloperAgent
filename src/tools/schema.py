@@ -122,8 +122,15 @@ class ToolSpec:
 
         validated: dict[str, Any] = {}
         for param in self.parameters:
-            # Enforce required fields and populate defaults for omitted optional parameters.
-            if param.name not in raw or raw[param.name] is None:
+            # Treat None and stringified null/none sentinels as omitted for nullable optional params.
+            raw_val = raw.get(param.name)
+            is_null_sentinel = (
+                not param.required
+                and param.default is None
+                and isinstance(raw_val, str)
+                and raw_val.strip().lower() in {"null", "none", ""}
+            )
+            if param.name not in raw or raw_val is None or is_null_sentinel:
                 if param.required:
                     raise ToolValidationError(
                         f"Missing required parameter '{param.name}' ({param.param_type}) for tool '{self.name}'."
@@ -131,7 +138,7 @@ class ToolSpec:
                 validated[param.name] = param.default
                 continue
 
-            value = raw[param.name]
+            value = raw_val
             self._check_type(param, value)
             # Enforce discrete allowed choices when enum is configured.
             if param.enum is not None and value not in param.enum:
