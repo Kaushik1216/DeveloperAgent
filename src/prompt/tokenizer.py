@@ -22,11 +22,11 @@ class TokenEstimator(Protocol):
 
 
 class CharHeuristicTokenEstimator:
-    """Conservative zero-dependency BPE proxy (1.15x chars / 3.5 + per-message framing)."""
+    """Conservative zero-dependency BPE proxy calibrated for code and grep outputs."""
 
     def __init__(
         self,
-        chars_per_token: float = 3.5,
+        chars_per_token: float = 2.7,
         safety_multiplier: float = 1.15,
         per_message_overhead: int = 8,
     ) -> None:

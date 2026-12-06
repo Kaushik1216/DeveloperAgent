@@ -274,3 +274,26 @@ def test_react_agent_recovers_from_context_overflow(tmp_path: Path) -> None:
     state = agent.run("Do task")
     assert state.status == AgentStatus.COMPLETED
     assert "Recovered" in state.final_answer
+
+
+def test_react_agent_recovers_across_multiple_overflow_compactions(tmp_path: Path) -> None:
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    llm = ScriptedLLM(
+        [
+            FakeResponse(tool_calls=[FakeToolCall("1", "read_file", "{}", {"path": "a.py"})]),
+            FakeResponse(tool_calls=[FakeToolCall("2", "list_dir", "{}", {"path": "."})]),
+            FakeResponse(tool_calls=[FakeToolCall("3", "read_file", "{}", {"path": "a.py", "start_line": 1, "end_line": 1})]),
+            ContextOverflowError("max_model_len exceeded round 1"),
+            ContextOverflowError("max_model_len exceeded round 2"),
+            FakeResponse(content="Recovered after progressive compaction."),
+        ]
+    )
+    agent = ReactAgent(
+        llm_client=llm,
+        registry=create_default_registry(tmp_path),
+        workspace_root=tmp_path,
+        config=AgentConfig(max_steps=10, prompt=PromptConfig(mode="text_react")),
+    )
+    state = agent.run("Do task")
+    assert state.status == AgentStatus.COMPLETED
+    assert "Recovered after progressive compaction." in state.final_answer

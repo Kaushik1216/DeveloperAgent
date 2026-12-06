@@ -219,28 +219,30 @@ class ReactAgent:
         step_index: int,
         max_steps: int,
     ) -> tuple[LLMResponseLike | None, BuiltPrompt, str | None]:
-        """Call the LLM and retry once after emergency compaction on ContextOverflowError.
+        """Call the LLM and retry iteratively with tighter compaction on ContextOverflowError.
 
-        Exists as a safety net when actual server BPE tokens slightly exceed heuristic estimates.
+        Exists as a safety net when dense code/grep outputs push BPE tokens above heuristic budgets.
         """
-        try:
-            resp = self.llm_client.chat(messages=built.messages, tools=built.tools)
-            return resp, built, None
-        except Exception as exc:
-            # Trigger emergency memory compaction once if the server reports max_model_len overflow.
-            if _is_context_overflow_error(exc) and memory.compact_one_step():
-                rebuilt = self.prompt_builder.build(
-                    task_prompt=task_prompt,
-                    memory=memory,
-                    step_index=step_index,
-                    max_steps=max_steps,
-                )
-                try:
-                    resp = self.llm_client.chat(messages=rebuilt.messages, tools=rebuilt.tools)
-                    return resp, rebuilt, None
-                except Exception as retry_exc:
-                    return None, rebuilt, f"LLM call failed after compaction: {type(retry_exc).__name__}: {retry_exc}"
-            return None, built, f"LLM call failed: {type(exc).__name__}: {exc}"
+        current = built
+        max_overflow_retries = 4
+        for attempt in range(max_overflow_retries + 1):
+            try:
+                resp = self.llm_client.chat(messages=current.messages, tools=current.tools)
+                return resp, current, None
+            except Exception as exc:
+                # Compact progressively across multiple rounds if one halving step still overflows.
+                if _is_context_overflow_error(exc) and attempt < max_overflow_retries and memory.compact_one_step():
+                    current = self.prompt_builder.build(
+                        task_prompt=task_prompt,
+                        memory=memory,
+                        step_index=step_index,
+                        max_steps=max_steps,
+                    )
+                    continue
+                if attempt > 0 and _is_context_overflow_error(exc):
+                    return None, current, f"LLM call failed after compaction: {type(exc).__name__}: {exc}"
+                return None, current, f"LLM call failed: {type(exc).__name__}: {exc}"
+        return None, current, "LLM call failed after overflow recovery retries."
 
     def _handle_parsed_action(
         self,
