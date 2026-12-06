@@ -147,3 +147,31 @@ def test_memory_manager_uses_optional_summarizer_fallback() -> None:
     assert summarizer.calls == 1
     snap = mem.build_snapshot()
     assert "Summarized 3 turns cleanly." in snap.working_memory_text
+
+
+def test_memory_defaults_retain_turns_and_preserve_search_pattern() -> None:
+    # Default Tier-2 rolling window stays >= 20 turns so early file reads stay visible under spare budget.
+    default_cfg = MemoryConfig()
+    assert default_cfg.rolling_window_turns >= 20
+
+    mem = MemoryManager("Fix bug", config=MemoryConfig(rolling_window_turns=1, min_rolling_turns=1))
+    mem.record_turn(
+        TurnRecord(
+            step_index=1,
+            tool_name="search_code",
+            tool_arguments={"pattern": "release", "path": "scripts", "glob": "*.py"},
+            raw_observation="No matches",
+            tool_success=True,
+        )
+    )
+    mem.record_turn(
+        TurnRecord(
+            step_index=2,
+            tool_name="list_dir",
+            tool_arguments={"path": "."},
+            raw_observation="scripts/",
+            tool_success=True,
+        )
+    )
+    snap = mem.build_snapshot()
+    assert "'release' in scripts glob='*.py'" in snap.working_memory_text

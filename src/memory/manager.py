@@ -260,9 +260,15 @@ class MemoryManager:
 
     @staticmethod
     def _format_turn_target(turn: TurnRecord) -> str:
-        """Extract the concise primary target (path/command/pattern) for a 1-line summary."""
+        """Extract the concise primary target (search pattern+path, command, or file path)."""
         args = turn.tool_arguments or {}
-        # Format file path (with line range when present), shell command, or search pattern.
+        # Check search pattern before path because search_code provides both pattern and path.
+        if "pattern" in args:
+            pat = repr(str(args["pattern"])[:40])
+            scope = str(args.get("path", "."))
+            glob_arg = args.get("glob")
+            glob_suffix = f" glob={glob_arg!r}" if glob_arg else ""
+            return f"{pat} in {scope}{glob_suffix}"
         if "path" in args:
             path = str(args["path"])
             if "start_line" in args and "end_line" in args and args["end_line"] is not None:
@@ -271,8 +277,6 @@ class MemoryManager:
         if "command" in args:
             cmd = str(args["command"]).replace("\n", " ").strip()
             return repr(cmd[:60] + ("..." if len(cmd) > 60 else ""))
-        if "pattern" in args:
-            return repr(str(args["pattern"])[:40])
         return ""
 
     @staticmethod
