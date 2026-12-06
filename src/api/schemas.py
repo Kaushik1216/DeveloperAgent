@@ -56,6 +56,7 @@ class LLMConfigDTO(BaseModel):
     vllm_gpu_memory_utilization: float = Field(default=0.85, ge=0.1, le=0.98)
     vllm_gpu_id: str = ""
     vllm_tmux_session: str = "vllm_gemma4_31b"
+    vllm_idle_timeout_seconds: int = Field(default=7200, ge=0, le=86400)
 
     remote_ssh_host: str = ""
     remote_ssh_user: str = ""
@@ -83,6 +84,35 @@ class RemoteControlResult(BaseModel):
     stderr: str = ""
 
 
+class ModelLoadingProgress(BaseModel):
+    """Parsed startup and weight-loading progress from the remote vLLM server log."""
+
+    stage: Literal[
+        "idle",
+        "starting",
+        "loading_weights",
+        "kv_cache",
+        "cuda_graphs",
+        "ready",
+        "error",
+    ] = "idle"
+    label: str = ""
+    percent: int | None = None
+    detail: str = ""
+    eta: str = ""
+    log_tail: str = ""
+
+
+class GPUInfo(BaseModel):
+    """Structured GPU memory and utilization row parsed from ``nvidia-smi``."""
+
+    index: int
+    memory_used_mib: int
+    memory_total_mib: int
+    memory_free_mib: int
+    utilization_pct: int
+
+
 class LLMStatusResponse(BaseModel):
     """Live health and connectivity status for local tunnel and remote vLLM."""
 
@@ -96,4 +126,7 @@ class LLMStatusResponse(BaseModel):
     served_models: list[str] = Field(default_factory=list)
     remote_tmux_active: bool | None = None
     gpu_summary: str = ""
+    gpus: list[GPUInfo] = Field(default_factory=list)
+    last_probe_age_s: float | None = None
+    loading_progress: ModelLoadingProgress | None = None
     error: str | None = None

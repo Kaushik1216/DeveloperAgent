@@ -185,7 +185,7 @@ class DockerSandboxManager:
             )
             code, out, err = self.exec_in_container(
                 container_id,
-                "tar -xzf /tmp/snapshot.tgz -C /workspace && rm -f /tmp/snapshot.tgz",
+                "tar --no-same-owner -xzf /tmp/snapshot.tgz -C /workspace && rm -f /tmp/snapshot.tgz",
                 timeout_s=180,
             )
             if code != 0:
@@ -203,6 +203,7 @@ class DockerSandboxManager:
         # Normalize git state at base_commit (or HEAD fallback) inside the container.
         setup_script = (
             "set -e\n"
+            "git config --global --add safe.directory /workspace\n"
             "if [ -d .git ]; then\n"
             "  git config core.filemode false || true\n"
             "  TARGET_REF='HEAD'\n"

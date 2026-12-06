@@ -15,6 +15,7 @@ export const App: React.FC = () => {
   const [jobsRoot, setJobsRoot] = useState<string>("jobs/");
   const [selectedJobId, setSelectedJobId] = useState<string>("");
   const [selectedTaskFolder, setSelectedTaskFolder] = useState<string>("");
+  const [detailJobId, setDetailJobId] = useState<string | null>(null);
   const [llmStatus, setLlmStatus] = useState<LLMStatusResponse | null>(null);
 
   const refreshJobs = useCallback(async () => {
@@ -27,12 +28,13 @@ export const App: React.FC = () => {
     }
   }, []);
 
-  const refreshLLMStatus = useCallback(async (probeRemote = false) => {
+  const refreshLLMStatus = useCallback(async (probeRemote = false): Promise<LLMStatusResponse | null> => {
     try {
       const res = await apiClient.getLLMStatus(probeRemote);
       setLlmStatus(res);
+      return res;
     } catch {
-      /* ignore transient */
+      return null;
     }
   }, []);
 
@@ -48,12 +50,19 @@ export const App: React.FC = () => {
     refreshLLMStatus(false);
 
     const jobTimer = setInterval(refreshJobs, 4000);
-    const llmTimer = setInterval(() => refreshLLMStatus(false), 12000);
     return () => {
       clearInterval(jobTimer);
-      clearInterval(llmTimer);
     };
   }, [refreshJobs, refreshLLMStatus]);
+
+  useEffect(() => {
+    // Pause background non-probing poll while on the LLM view so RemoteLLMView owns status polling cleanly.
+    if (activeView === "llm") return;
+    const llmTimer = setInterval(() => {
+      void refreshLLMStatus(false);
+    }, 12000);
+    return () => clearInterval(llmTimer);
+  }, [activeView, refreshLLMStatus]);
 
   const runningJobs = jobs.filter((j) => j.status === "RUNNING" || j.status === "QUEUED").length;
 
@@ -61,7 +70,12 @@ export const App: React.FC = () => {
     <div className="app-shell">
       <Sidebar
         activeView={activeView}
-        onSelectView={setActiveView}
+        onSelectView={(view) => {
+          if (view === "jobs") {
+            setDetailJobId(null);
+          }
+          setActiveView(view);
+        }}
         taskCount={tasks.length}
         jobCount={jobs.length}
         runningJobs={runningJobs}
@@ -87,6 +101,8 @@ export const App: React.FC = () => {
           <JobsView
             jobs={jobs}
             jobsRoot={jobsRoot}
+            selectedDetailJobId={detailJobId}
+            onSelectDetailJob={setDetailJobId}
             onRefresh={refreshJobs}
             onInspectTask={(jobId, taskFolder) => {
               setSelectedJobId(jobId);

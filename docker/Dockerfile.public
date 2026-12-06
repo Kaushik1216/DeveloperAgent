@@ -15,7 +15,8 @@ COPY telnetlib.py /usr/local/lib/python3.13/site-packages/telnetlib.py
 # Set git config to avoid warnings
 RUN git config --global user.email "agent@eval" \
     && git config --global user.name "Agent" \
-    && git config --global init.defaultBranch main
+    && git config --global init.defaultBranch main \
+    && git config --global --add safe.directory /workspace
 
 ENV TEST_TMPDIR=/tmp
 

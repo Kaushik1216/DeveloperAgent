@@ -163,6 +163,7 @@ export interface LLMConfigDTO {
   vllm_gpu_memory_utilization: number;
   vllm_gpu_id: string;
   vllm_tmux_session: string;
+  vllm_idle_timeout_seconds?: number;
   remote_ssh_host: string;
   remote_ssh_user: string;
   remote_project_dir: string;
@@ -171,6 +172,32 @@ export interface LLMConfigDTO {
   remote_log_dir: string;
   tunnel_local_port: number;
   tunnel_remote_port: number;
+}
+
+export type LoadingStage =
+  | "idle"
+  | "starting"
+  | "loading_weights"
+  | "kv_cache"
+  | "cuda_graphs"
+  | "ready"
+  | "error";
+
+export interface ModelLoadingProgress {
+  stage: LoadingStage;
+  label: string;
+  percent: number | null;
+  detail: string;
+  eta: string;
+  log_tail: string;
+}
+
+export interface GPUInfo {
+  index: number;
+  memory_used_mib: number;
+  memory_total_mib: number;
+  memory_free_mib: number;
+  utilization_pct: number;
 }
 
 export interface LLMStatusResponse {
@@ -184,6 +211,9 @@ export interface LLMStatusResponse {
   served_models: string[];
   remote_tmux_active: boolean | null;
   gpu_summary: string;
+  gpus?: GPUInfo[];
+  last_probe_age_s?: number | null;
+  loading_progress?: ModelLoadingProgress | null;
   error: string | null;
 }
 

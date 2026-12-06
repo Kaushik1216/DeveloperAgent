@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 
 from src.agent import AgentConfig, AgentStatus, ReactAgent
 from src.api import RemoteLLMService, create_app
+from src.api.llm_service import _parse_vllm_log_progress
 from src.jobs import JobDiskStore, JobManager, JobStatus, TaskCatalogService
 from src.llm import LLMConfig, RemoteLLMClient
 from src.observability import (
@@ -408,3 +409,99 @@ def test_openai_compatible_mode_persistence_status_and_payload(tmp_path: Path, m
 
     assert "chat_template_kwargs" not in captured_payloads[0]
     assert "chat_template_kwargs" in captured_payloads[1]
+
+
+def test_vllm_log_progress_parsing_and_remote_probe(tmp_path: Path, monkeypatch: Any) -> None:
+    monkeypatch.setenv("LLM_MODE", "remote_vllm")
+    monkeypatch.setenv("LLM_BASE_URL", "http://127.0.0.1:18999/v1")
+    monkeypatch.setenv("TUNNEL_LOCAL_PORT", "18999")
+
+    shard_log = (
+        "INFO Starting to load model...\n"
+        "Loading safetensors checkpoint shards:  50% Completed | 5/10 [00:20<00:20,  4.00s/it]\n"
+    )
+    p_shard = _parse_vllm_log_progress(shard_log, tmux_active=True, llm_reachable=False)
+    assert p_shard.stage == "loading_weights"
+    assert p_shard.percent == 42  # 10 + int(50 * 0.65)
+    assert "5/10 shards loaded" in p_shard.detail
+    assert "5 remaining" in p_shard.detail
+    assert "00:20" in p_shard.eta
+
+    kv_log = shard_log + "INFO Available KV cache memory: 12.40 GiB\n"
+    p_kv = _parse_vllm_log_progress(kv_log, tmux_active=True, llm_reachable=False)
+    assert p_kv.stage == "kv_cache"
+    assert p_kv.percent == 80
+
+    graph_log = kv_log + "Capturing CUDA graphs (mixed prefill-decode, PIECEWISE):  60% Completed | 6/10 [00:06<00:04, 1.00s/it]\n"
+    p_graph = _parse_vllm_log_progress(graph_log, tmux_active=True, llm_reachable=False)
+    assert p_graph.stage == "cuda_graphs"
+    assert p_graph.percent == 91
+    assert "6/10 graphs captured" in p_graph.detail
+
+    err_log = "torch.OutOfMemoryError: CUDA out of memory.\n"
+    p_err = _parse_vllm_log_progress(err_log, tmux_active=False, llm_reachable=False)
+    assert p_err.stage == "error"
+    assert "OutOfMemoryError" in p_err.detail
+
+    p_ready = _parse_vllm_log_progress(graph_log, tmux_active=True, llm_reachable=True)
+    assert p_ready.stage == "ready"
+    assert p_ready.percent == 100
+
+    watchdog_log = "[watchdog] Idle for 7205s (>= 7200s) without inference calls. Auto-stopping 'vllm_gemma4_31b'.\n"
+    p_wd = _parse_vllm_log_progress(watchdog_log, tmux_active=False, llm_reachable=False)
+    assert p_wd.stage == "idle"
+    assert "auto-stopped" in p_wd.label.lower()
+    assert "7205s" in p_wd.detail
+
+    # Verify RemoteLLMService._probe_remote_host parses __GPU_START__ and __LOG_START__ markers.
+    dotenv_path = tmp_path / ".env"
+    dotenv_path.write_text(
+        "LLM_BASE_URL=http://127.0.0.1:18999/v1\n"
+        "TUNNEL_LOCAL_PORT=18999\n"
+        "REMOTE_SSH_HOST=example.cluster\n"
+        "REMOTE_SSH_USER=devuser\n"
+        "REMOTE_PROJECT_DIR=/remote/developeragent\n",
+        encoding="utf-8",
+    )
+
+    def marker_ssh_runner(cmd: list[str], timeout_s: float) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=(
+                "TMUX_UP\n"
+                "__GPU_START__\n"
+                "7, 24000 MiB, 21000 MiB, 12%\n"
+                "__LOG_START__\n"
+                "Loading safetensors checkpoint shards:  50% Completed | 5/10 [00:20<00:20,  4.00s/it]\n"
+            ),
+            stderr="",
+        )
+
+    service = RemoteLLMService(dotenv_path=dotenv_path, ssh_runner=marker_ssh_runner)
+    status = service.get_status(probe_remote_ssh=True)
+    assert status.remote_tmux_active is True
+    assert "24000 MiB" in status.gpu_summary
+    assert len(status.gpus) == 1
+    assert status.gpus[0].index == 7
+    assert status.gpus[0].memory_used_mib == 24000
+    assert status.gpus[0].memory_free_mib == 21000
+    assert status.gpus[0].memory_total_mib == 45000
+    assert status.gpus[0].utilization_pct == 12
+    assert status.loading_progress is not None
+    assert status.loading_progress.stage == "loading_weights"
+    assert "5/10 shards loaded" in status.loading_progress.detail
+
+    # Subsequent non-probing poll preserves cached remote probe instead of wiping to UNKNOWN.
+    cached_status = service.get_status(probe_remote_ssh=False)
+    assert cached_status.remote_tmux_active is True
+    assert len(cached_status.gpus) == 1
+    assert cached_status.loading_progress is not None
+    assert cached_status.loading_progress.stage == "loading_weights"
+    assert cached_status.error == "SSH tunnel port is closed — start the SSH tunnel first."
+
+    # Stale "Application startup complete" log when tmux is dead must report stopped (idle), not 98% loading.
+    stale_log = "INFO Application startup complete.\n"
+    p_stale = _parse_vllm_log_progress(stale_log, tmux_active=False, llm_reachable=False)
+    assert p_stale.stage == "idle"
+    assert p_stale.percent == 0

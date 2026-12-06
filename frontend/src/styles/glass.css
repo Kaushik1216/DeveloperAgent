@@ -203,6 +203,14 @@ body,
   margin-bottom: 1.15rem;
 }
 
+.grid-2-equal {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+  gap: 1rem;
+  margin-bottom: 1.15rem;
+  align-items: start;
+}
+
 .obs-layout {
   display: grid;
   grid-template-columns: 300px 1fr;
@@ -319,6 +327,116 @@ body,
 
 @keyframes spin {
   to { transform: rotate(360deg); }
+}
+
+.progress-track {
+  width: 100%;
+  height: 10px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.8);
+  border: 1px solid var(--glass-border);
+  overflow: hidden;
+  margin-top: 0.55rem;
+}
+
+.progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.45s ease;
+  background: linear-gradient(90deg, var(--accent), var(--amber));
+}
+
+.progress-fill.ready {
+  background: linear-gradient(90deg, #10b981, #34d399);
+}
+
+.progress-fill.error {
+  background: linear-gradient(90deg, #f43f5e, #fb7185);
+}
+
+.result-box {
+  width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  white-space: pre-wrap;
+  line-height: 1.4;
+}
+
+.stage-pipeline {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.5rem;
+  margin-top: 0.75rem;
+}
+
+.stage-step {
+  padding: 0.45rem 0.6rem;
+  border-radius: 8px;
+  border: 1px solid var(--glass-border);
+  background: rgba(15, 23, 42, 0.52);
+  font-size: 0.74rem;
+  color: var(--text-muted);
+  text-align: center;
+}
+
+.stage-step.active {
+  border-color: rgba(251, 191, 36, 0.55);
+  background: rgba(245, 158, 11, 0.14);
+  color: #fde68a;
+  font-weight: 600;
+}
+
+.stage-step.done {
+  border-color: rgba(52, 211, 153, 0.45);
+  background: rgba(16, 185, 129, 0.14);
+  color: #a7f3d0;
+  font-weight: 600;
+}
+
+.stage-step.error {
+  border-color: rgba(251, 113, 133, 0.55);
+  background: rgba(244, 63, 94, 0.16);
+  color: #fda4af;
+  font-weight: 600;
+}
+
+.gpu-table-wrap {
+  margin-top: 0.85rem;
+  overflow-x: auto;
+  border: 1px solid var(--glass-border);
+  border-radius: 10px;
+  background: rgba(10, 15, 30, 0.5);
+}
+
+.gpu-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.78rem;
+  font-family: var(--mono);
+}
+
+.gpu-table th,
+.gpu-table td {
+  padding: 0.45rem 0.65rem;
+  text-align: left;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.1);
+  white-space: nowrap;
+}
+
+.gpu-table th {
+  color: var(--text-muted);
+  font-weight: 600;
+  font-size: 0.72rem;
+}
+
+.gpu-table tr:last-child td {
+  border-bottom: none;
+}
+
+@media (max-width: 720px) {
+  .stage-pipeline {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
 .pill-btn {
