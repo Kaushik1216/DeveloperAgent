@@ -12,6 +12,9 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
+from src.prompt.snapshot import EnvironmentSnapshot
+
+from .docker_sandbox import DockerConfig, DockerSandboxManager
 from .models import EvalTask, VerificationResult
 
 
@@ -96,12 +99,18 @@ class TaskWorkspaceManager:
         *,
         test_command: str | None = None,
         test_timeout_s: int = 120,
+        use_docker: bool = False,
+        docker_config: DockerConfig | None = None,
     ) -> None:
-        """Configure snapshot root, verification command, and test timeout."""
+        """Configure snapshot root, verification command, test timeout, and optional Docker sandbox."""
         self.snapshots_dir = Path(snapshots_dir).resolve()
         self._has_custom_test_command = test_command is not None
-        self.test_command = test_command or f'"{sys.executable}" -m pytest'
+        self.test_command = test_command or (
+            "python3 -m pytest" if use_docker else f'"{sys.executable}" -m pytest'
+        )
         self.test_timeout_s = test_timeout_s
+        self.use_docker = use_docker
+        self.docker_manager = DockerSandboxManager(docker_config) if use_docker else None
 
     def resolve_snapshot_path(self, repo_slug: str) -> Path:
         """Locate the local snapshot directory for ``repo_slug`` across naming conventions.
@@ -151,11 +160,46 @@ class TaskWorkspaceManager:
         proc = _run_git(workspace, ["diff", "--binary"], check=False)
         return proc.stdout
 
+    @contextmanager
+    def open_docker_workspace(self, task: EvalTask) -> Iterator[str]:
+        """Start a Docker sandbox, copy the dataset snapshot into ``/workspace``, and yield container ID.
+
+        Guarantees the host dataset snapshot is never modified during task execution.
+        """
+        if self.docker_manager is None:
+            raise RuntimeError("TaskWorkspaceManager was initialized with use_docker=False.")
+        source = self.resolve_snapshot_path(task.repo)
+        container_id = self.docker_manager.start_container(name_prefix="devagent_task")
+        try:
+            self.docker_manager.copy_snapshot_to_container(container_id, source, task.base_commit)
+            yield container_id
+        finally:
+            self.docker_manager.stop_container(container_id)
+
+    def capture_docker_git_diff(self, container_id: str) -> str:
+        """Capture all modified and newly created files inside a Docker sandbox as a unified diff."""
+        if self.docker_manager is None:
+            raise RuntimeError("TaskWorkspaceManager was initialized with use_docker=False.")
+        return self.docker_manager.capture_git_diff(container_id)
+
+    def build_docker_environment_snapshot(
+        self,
+        container_id: str,
+        workspace_name: str,
+    ) -> EnvironmentSnapshot:
+        """Inspect OS, Python version, and repo tree inside the Docker sandbox."""
+        if self.docker_manager is None:
+            raise RuntimeError("TaskWorkspaceManager was initialized with use_docker=False.")
+        return self.docker_manager.build_environment_snapshot(container_id, workspace_name)
+
     def verify_patch(self, task: EvalTask, agent_patch: str) -> VerificationResult:
         """Apply ``agent_patch`` + ``task.test_patch`` to a fresh copy and run pytest.
 
         Exists to verify fixes hermetically without trusting any test edits made by the agent.
         """
+        if self.use_docker:
+            return self._verify_patch_docker(task, agent_patch)
+
         source = self.resolve_snapshot_path(task.repo)
         temp_root = Path(tempfile.mkdtemp(prefix="devagent_verify_"))
         verify_dir = temp_root / "repo"
@@ -245,6 +289,72 @@ class TaskWorkspaceManager:
             )
         finally:
             _safe_rmtree(temp_root)
+
+    def _verify_patch_docker(self, task: EvalTask, agent_patch: str) -> VerificationResult:
+        """Verify ``agent_patch`` + ``task.test_patch`` inside a fresh Docker container."""
+        assert self.docker_manager is not None
+        source = self.resolve_snapshot_path(task.repo)
+        container_id = self.docker_manager.start_container(name_prefix="devagent_verify")
+        try:
+            self.docker_manager.copy_snapshot_to_container(container_id, source, task.base_commit)
+
+            if agent_patch.strip():
+                ok, msg = self.docker_manager.apply_patch_in_container(container_id, agent_patch)
+                if not ok:
+                    return VerificationResult(
+                        passed=False,
+                        patch_applied=False,
+                        test_patch_applied=False,
+                        exit_code=None,
+                        output=msg,
+                        error=f"Agent patch failed to apply cleanly: {msg}",
+                    )
+
+            if task.test_patch.strip():
+                ok, msg = self.docker_manager.apply_patch_in_container(container_id, task.test_patch)
+                if not ok:
+                    return VerificationResult(
+                        passed=False,
+                        patch_applied=True,
+                        test_patch_applied=False,
+                        exit_code=None,
+                        output=msg,
+                        error=f"Ground-truth test_patch failed to apply: {msg}",
+                    )
+
+            cmd = self.test_command
+            if not self._has_custom_test_command:
+                target_files = _extract_test_files(task.test_patch)
+                if target_files:
+                    quoted = " ".join(f'"{f}"' for f in target_files)
+                    cmd = f"{cmd} {quoted}"
+
+            code, out, err = self.docker_manager.exec_in_container(
+                container_id,
+                cmd,
+                timeout_s=self.test_timeout_s,
+                env={"CI": "true", "GIT_TERMINAL_PROMPT": "0", "PAGER": "cat"},
+            )
+            combined_out = (out + "\n" + err).strip()
+            if code == 124:
+                return VerificationResult(
+                    passed=False,
+                    patch_applied=True,
+                    test_patch_applied=True,
+                    exit_code=None,
+                    output=combined_out,
+                    error=f"Verification tests timed out after {self.test_timeout_s}s.",
+                )
+            return VerificationResult(
+                passed=(code == 0),
+                patch_applied=True,
+                test_patch_applied=True,
+                exit_code=code,
+                output=combined_out,
+                error=None if code == 0 else f"pytest exited with {code}",
+            )
+        finally:
+            self.docker_manager.stop_container(container_id)
 
     def _prepare_clean_copy(self, source: Path, dest: Path, base_commit: str) -> None:
         """Copy snapshot directory to ``dest`` and reset git state to ``base_commit`` or ``HEAD``."""

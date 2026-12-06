@@ -42,6 +42,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-steps", type=int, default=30, help="Maximum ReAct steps per task.")
     parser.add_argument("--tunnel", action="store_true", help="Open SSH tunnel to remote LLM.")
     parser.add_argument("--no-verify", action="store_true", help="Skip ground-truth pytest verification.")
+    parser.add_argument("--no-docker", action="store_true", help="Run tasks directly on host instead of Docker sandbox.")
     return parser
 
 
@@ -62,7 +63,7 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
 
-    ws_mgr = TaskWorkspaceManager(args.snapshots)
+    ws_mgr = TaskWorkspaceManager(args.snapshots, use_docker=not args.no_docker)
     reporter = EvalReporter(args.output_dir)
     eval_cfg = EvalConfig(output_dir=Path(args.output_dir), verify_tests=not args.no_verify)
     # Open an SSH tunnel only when --tunnel is passed (skip when running on the GPU server).

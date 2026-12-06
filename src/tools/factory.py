@@ -4,6 +4,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from .docker_tools import (
+    DockerEditFileTool,
+    DockerListDirTool,
+    DockerReadFileTool,
+    DockerRunShellTool,
+    DockerSearchCodeTool,
+    DockerWriteFileTool,
+)
 from .filesystem import EditFileTool, ListDirTool, ReadFileTool, WriteFileTool
 from .registry import ToolRegistry
 from .sandbox import WorkspaceSandbox
@@ -16,13 +24,24 @@ def create_default_registry(
     *,
     allow_shell: bool = True,
     shell_timeout_s: int = 30,
+    docker_container: str | None = None,
 ) -> ToolRegistry:
-    """Assemble the default sandboxed ToolRegistry for a workspace root.
+    """Assemble the default sandboxed ToolRegistry for a workspace root or Docker container.
 
-    Exists as a single composition root wiring one shared WorkspaceSandbox across tools.
+    Exists as a single composition root wiring one shared sandbox across tools.
     """
-    sandbox = WorkspaceSandbox(workspace_root)
     registry = ToolRegistry()
+    if docker_container is not None:
+        registry.register(DockerListDirTool(docker_container))
+        registry.register(DockerSearchCodeTool(docker_container))
+        registry.register(DockerReadFileTool(docker_container))
+        registry.register(DockerEditFileTool(docker_container))
+        registry.register(DockerWriteFileTool(docker_container))
+        if allow_shell:
+            registry.register(DockerRunShellTool(docker_container, default_timeout_s=shell_timeout_s))
+        return registry
+
+    sandbox = WorkspaceSandbox(workspace_root)
     registry.register(ListDirTool(sandbox))
     registry.register(SearchCodeTool(sandbox))
     registry.register(ReadFileTool(sandbox))

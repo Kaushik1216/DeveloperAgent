@@ -12,6 +12,8 @@ from typing import Protocol
 
 from src.agent.loop import AgentConfig, LLMClientProtocol, ReactAgent
 from src.agent.state import AgentState, AgentStatus
+from src.prompt.builder import PromptBuilder
+from src.prompt.snapshot import EnvironmentSnapshot
 from src.tools.factory import create_default_registry
 
 from .models import EvalSummary, EvalTask, FailureCategory, TaskResult, VerificationResult
@@ -40,14 +42,34 @@ class DefaultAgentFactory:
         self.agent_config = agent_config if agent_config is not None else AgentConfig()
         self.shell_timeout_s = shell_timeout_s
 
-    def build_agent(self, workspace: Path) -> ReactAgent:
-        """Instantiate a fresh ReactAgent and sandboxed ToolRegistry bound to ``workspace``."""
-        registry = create_default_registry(workspace, shell_timeout_s=self.shell_timeout_s)
+    def build_agent(
+        self,
+        workspace: Path,
+        *,
+        docker_container: str | None = None,
+        env_snapshot: EnvironmentSnapshot | None = None,
+    ) -> ReactAgent:
+        """Instantiate a fresh ReactAgent and sandboxed ToolRegistry bound to ``workspace`` or Docker."""
+        registry = create_default_registry(
+            workspace,
+            shell_timeout_s=self.shell_timeout_s,
+            docker_container=docker_container,
+        )
+        prompt_builder = (
+            PromptBuilder(
+                registry=registry,
+                env_snapshot=env_snapshot,
+                config=self.agent_config.prompt,
+            )
+            if env_snapshot is not None
+            else None
+        )
         return ReactAgent(
             llm_client=self.llm_client,
             registry=registry,
             workspace_root=workspace,
             config=self.agent_config,
+            prompt_builder=prompt_builder,
         )
 
 
@@ -148,11 +170,25 @@ class EvalRunner:
         generated_patch = ""
 
         try:
-            with self.workspace_manager.open_task_workspace(task) as workspace:
-                agent = self.agent_factory.build_agent(workspace)
-                # Strict eval: expose ONLY task.problem_statement (never patch/test_patch/hints).
-                state = agent.run(task.problem_statement, task_id=task.instance_id)
-                generated_patch = self.workspace_manager.capture_git_diff(workspace)
+            if self.workspace_manager.use_docker:
+                with self.workspace_manager.open_docker_workspace(task) as container_id:
+                    env_snapshot = self.workspace_manager.build_docker_environment_snapshot(
+                        container_id,
+                        task.repo.split("/")[-1],
+                    )
+                    agent = self.agent_factory.build_agent(
+                        Path("/workspace"),
+                        docker_container=container_id,
+                        env_snapshot=env_snapshot,
+                    )
+                    state = agent.run(task.problem_statement, task_id=task.instance_id)
+                    generated_patch = self.workspace_manager.capture_docker_git_diff(container_id)
+            else:
+                with self.workspace_manager.open_task_workspace(task) as workspace:
+                    agent = self.agent_factory.build_agent(workspace)
+                    # Strict eval: expose ONLY task.problem_statement (never patch/test_patch/hints).
+                    state = agent.run(task.problem_statement, task_id=task.instance_id)
+                    generated_patch = self.workspace_manager.capture_git_diff(workspace)
         except Exception as exc:
             wall_s = time.perf_counter() - t0
             return TaskResult(
