@@ -363,6 +363,9 @@ class ReactAgent:
                 return tool_traces
 
             tool_result = self.registry.dispatch(call.name, call.arguments)
+            # Reset repeat-loop window after a successful file edit so post-edit verification reads stay fresh.
+            if tool_result.success and call.name in {"edit_file", "write_file"}:
+                state.action_history_hashes.clear()
             obs_text = tool_result.to_observation_text()
             nudge_text: str | None = None
             # Append loop-guard guidance onto the observation when repeats reach nudge threshold.

@@ -129,6 +129,27 @@ def test_loop_detector_detects_alternating_cycle() -> None:
     assert decisions[-1] == LoopDecision.STALL
 
 
+def test_loop_detector_catches_non_consecutive_window_repeats() -> None:
+    detector = LoopDetector(
+        LoopGuardConfig(
+            window_size=12,
+            window_repeat_nudge_threshold=3,
+            window_repeat_stall_threshold=4,
+        )
+    )
+    hist: list[str] = []
+    # Interleave 3 distinct calls before repeating a.py across non-adjacent turns.
+    assert detector.check_and_record(hist, "read_file", {"path": "a.py"}).decision == LoopDecision.OK
+    assert detector.check_and_record(hist, "list_dir", {"path": "src"}).decision == LoopDecision.OK
+    assert detector.check_and_record(hist, "read_file", {"path": "b.py"}).decision == LoopDecision.OK
+    assert detector.check_and_record(hist, "read_file", {"path": "a.py"}).decision == LoopDecision.OK
+    assert detector.check_and_record(hist, "list_dir", {"path": "tests"}).decision == LoopDecision.OK
+    d_nudge = detector.check_and_record(hist, "read_file", {"path": "a.py"})
+    assert d_nudge.decision == LoopDecision.NUDGE
+    d_stall = detector.check_and_record(hist, "read_file", {"path": "a.py"})
+    assert d_stall.decision == LoopDecision.STALL
+
+
 def test_react_agent_happy_path_inspect_edit_verify(tmp_path: Path) -> None:
     target = tmp_path / "math_utils.py"
     target.write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")

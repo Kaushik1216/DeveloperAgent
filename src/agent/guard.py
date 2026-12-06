@@ -30,6 +30,9 @@ class LoopGuardConfig:
     repeat_nudge_threshold: int = 2
     repeat_stall_threshold: int = 4
     cycle_stall_repeats: int = 3
+    window_size: int = 16
+    window_repeat_nudge_threshold: int = 3
+    window_repeat_stall_threshold: int = 5
 
 
 @dataclass(frozen=True)
@@ -102,6 +105,20 @@ class LoopDetector:
                 ),
             )
 
+        # Halt as STALLED once total repeats in the sliding window hit window_repeat_stall_threshold.
+        recent_window = history_hashes[-self.config.window_size :]
+        window_count = sum(1 for h in recent_window if h == action_hash)
+        if window_count >= self.config.window_repeat_stall_threshold:
+            return LoopCheckResult(
+                decision=LoopDecision.STALL,
+                action_hash=action_hash,
+                consecutive_repeats=consecutive,
+                message=(
+                    f"Agent stalled: repeated identical call '{tool_name}' {window_count} times "
+                    f"within the last {len(recent_window)} actions without workspace edits."
+                ),
+            )
+
         # Inject a warning nudge before hard-stalling so the model can pivot strategy.
         if consecutive >= self.config.repeat_nudge_threshold:
             return LoopCheckResult(
@@ -115,11 +132,31 @@ class LoopDetector:
                 ),
             )
 
+        # Detect non-consecutive re-read/search loops spread across the trailing window.
+        if window_count >= self.config.window_repeat_nudge_threshold and not self._is_two_step_prefix(
+            history_hashes
+        ):
+            return LoopCheckResult(
+                decision=LoopDecision.NUDGE,
+                action_hash=action_hash,
+                consecutive_repeats=consecutive,
+                message=(
+                    f"[Loop Guard Notice: You have already run '{tool_name}' with these exact arguments "
+                    f"{window_count} times recently without editing files. Do not re-read unchanged files—"
+                    "implement your changes with edit_file/write_file or inspect a different target.]"
+                ),
+            )
+
         return LoopCheckResult(
             decision=LoopDecision.OK,
             action_hash=action_hash,
             consecutive_repeats=consecutive,
         )
+
+    @staticmethod
+    def _is_two_step_prefix(history: list[str]) -> bool:
+        """Return True when trailing history matches an active A-B-A-B-A alternation."""
+        return len(history) >= 5 and history[-1] == history[-3] == history[-5] and history[-1] != history[-2]
 
     def _has_alternating_cycle(self, history: list[str]) -> bool:
         """Detect A-B-A-B alternating oscillation across ``cycle_stall_repeats`` pairs.
