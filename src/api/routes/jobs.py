@@ -8,13 +8,13 @@ import queue
 from typing import AsyncIterator
 
 from fastapi import APIRouter, Depends, HTTPException
-from fastapi.responses import StreamingResponse
+from fastapi.responses import PlainTextResponse, StreamingResponse
 
 from src.jobs.executor import JobManager
-from src.jobs.models import JobTaskInput
+from src.jobs.models import JobStatus, JobTaskInput
 
 from ..dependencies import get_job_manager
-from ..schemas import CreateJobRequest
+from ..schemas import CreateJobRequest, RerunJobRequest
 
 router = APIRouter(prefix="/api/jobs", tags=["jobs"])
 
@@ -40,6 +40,12 @@ def create_job(
         task_inputs=task_inputs,
         max_steps=body.max_steps,
         mode=body.mode,
+        max_context_tokens=body.max_context_tokens,
+        max_output_tokens=body.max_output_tokens,
+        temperature=body.temperature,
+        enable_thinking=body.enable_thinking,
+        shell_timeout_s=body.shell_timeout_s,
+        extra_system_instructions=body.extra_system_instructions,
         use_tunnel=body.use_tunnel,
         verify_tests=body.verify_tests,
     )
@@ -67,6 +73,78 @@ def get_job(job_id: str, manager: JobManager = Depends(get_job_manager)) -> dict
     if manifest is None:
         raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
     return manifest.to_dict()
+
+
+@router.post("/{job_id}/stop")
+def stop_job(job_id: str, manager: JobManager = Depends(get_job_manager)) -> dict[str, object]:
+    """Stop an active job (or mark a stale RUNNING/QUEUED job as CANCELLED)."""
+    try:
+        manifest = manager.cancel_job(job_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if manifest is None:
+        raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+    return manifest.to_dict()
+
+
+@router.post("/{job_id}/rerun", status_code=201)
+def rerun_job(
+    job_id: str,
+    body: RerunJobRequest | None = None,
+    manager: JobManager = Depends(get_job_manager),
+) -> dict[str, object]:
+    """Clone and rerun all tasks or only failed tasks from an existing job."""
+    failed_only = body.failed_only if body is not None else False
+    try:
+        manifest = manager.rerun_job(job_id, failed_only=failed_only)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if manifest is None:
+        raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+    return manifest.to_dict()
+
+
+@router.get("/{job_id}/tasks/{task_folder}/patch")
+def download_task_patch(
+    job_id: str,
+    task_folder: str,
+    manager: JobManager = Depends(get_job_manager),
+) -> PlainTextResponse:
+    """Download the generated ``patch.diff`` for one task folder."""
+    try:
+        tdir = manager.store.task_dir(job_id, task_folder)
+        manifest = manager.store.load_job(job_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if manifest is None:
+        raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+    patch_file = tdir / "patch.diff"
+    content = ""
+    if patch_file.is_file():
+        content = patch_file.read_text(encoding="utf-8", errors="replace")
+    else:
+        matched = next((t for t in manifest.tasks if t.task_folder == task_folder), None)
+        if matched is None:
+            raise HTTPException(status_code=404, detail=f"Task folder '{task_folder}' not found.")
+        content = matched.generated_patch
+    headers = {"Content-Disposition": f'attachment; filename="{task_folder}.patch.diff"'}
+    return PlainTextResponse(content=content, headers=headers)
+
+
+@router.delete("/{job_id}")
+def delete_job(job_id: str, manager: JobManager = Depends(get_job_manager)) -> dict[str, object]:
+    """Delete a completed/failed job folder and all its trace data from disk."""
+    try:
+        manifest = manager.store.load_job(job_id)
+        jdir = manager.store.job_dir(job_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if manifest is None and not jdir.exists():
+        raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+    if manifest is not None and manifest.status in {JobStatus.QUEUED, JobStatus.RUNNING}:
+        raise HTTPException(status_code=409, detail=f"Cannot delete active job '{job_id}' while {manifest.status.value}.")
+    deleted = manager.store.delete_job(job_id)
+    return {"ok": deleted, "job_id": job_id}
 
 
 @router.get("/{job_id}/tasks/{task_folder}/steps")

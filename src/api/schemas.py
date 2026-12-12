@@ -27,8 +27,61 @@ class CreateJobRequest(BaseModel):
     tasks: list[TaskSelectionItem] = Field(..., min_length=1)
     max_steps: int = Field(default=25, ge=1, le=100)
     mode: Literal["native", "text_react"] = "native"
+    max_context_tokens: int | None = Field(
+        default=None,
+        ge=1024,
+        le=262144,
+        description="Optional per-job context length override (e.g. 32768, 65536, 131072).",
+    )
+    max_output_tokens: int | None = Field(
+        default=None,
+        ge=128,
+        le=65536,
+        description="Optional per-job max completion/output tokens override (e.g. 4096, 8192, 16384).",
+    )
+    temperature: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=2.0,
+        description="Optional per-job sampling temperature override.",
+    )
+    enable_thinking: bool | None = Field(
+        default=None,
+        description="Optional per-job reasoning/thinking toggle override.",
+    )
+    shell_timeout_s: int = Field(
+        default=30,
+        ge=5,
+        le=300,
+        description="Default timeout in seconds for run_shell tool commands.",
+    )
+    extra_system_instructions: str = Field(
+        default="",
+        max_length=4000,
+        description="Optional additional domain/task instructions appended to Layer 1 system prompt.",
+    )
     use_tunnel: bool = False
     verify_tests: bool = True
+
+
+class RerunJobRequest(BaseModel):
+    """Request body for cloning and rerunning a previous job."""
+
+    failed_only: bool = Field(
+        default=False,
+        description="When true, only tasks with FAILED status are rerun.",
+    )
+
+
+class WorkspaceValidationResponse(BaseModel):
+    """Result of validating a user-supplied local workspace path."""
+
+    exists: bool
+    is_dir: bool
+    is_git_repo: bool
+    git_branch: str = ""
+    resolved_path: str = ""
+    message: str = ""
 
 
 class LLMConfigDTO(BaseModel):

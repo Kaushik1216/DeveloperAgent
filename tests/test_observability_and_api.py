@@ -242,6 +242,8 @@ def test_fastapi_tasks_jobs_steps_and_llm_endpoints(tmp_path: Path, monkeypatch:
                 "name": "Portal test job",
                 "max_steps": 5,
                 "mode": "native",
+                "max_context_tokens": 131072,
+                "max_output_tokens": 8192,
                 "use_tunnel": False,
                 "verify_tests": False,
                 "tasks": [
@@ -274,6 +276,8 @@ def test_fastapi_tasks_jobs_steps_and_llm_endpoints(tmp_path: Path, monkeypatch:
             time.sleep(0.05)
 
         assert detail["status"] == JobStatus.COMPLETED.value, detail
+        assert detail["max_context_tokens"] == 131072
+        assert detail["max_output_tokens"] == 8192
         assert detail["tasks"][0]["steps_count"] == 2
         assert (tmp_path / "jobs" / job_id / "job.json").is_file()
         assert (tmp_path / "jobs" / job_id / task_folder / "task.json").is_file()
@@ -299,9 +303,11 @@ def test_fastapi_tasks_jobs_steps_and_llm_endpoints(tmp_path: Path, monkeypatch:
         assert cfg["remote_ssh_host"] == "example.cluster"
         cfg["llm_temperature"] = 0.25
         cfg["vllm_gpu_id"] = "0"
+        cfg["vllm_max_model_len"] = 65536
         save_res = client.put("/api/llm/config", json=cfg)
         assert save_res.status_code == 200
         assert save_res.json()["llm_temperature"] == 0.25
+        assert save_res.json()["vllm_max_model_len"] == 65536
         assert "LLM_TEMPERATURE=0.25" in dotenv_path.read_text(encoding="utf-8")
 
         status_res = client.get("/api/llm/status?probe_remote=true").json()
@@ -311,10 +317,61 @@ def test_fastapi_tasks_jobs_steps_and_llm_endpoints(tmp_path: Path, monkeypatch:
         start_res = client.post("/api/llm/remote/start", json={"gpu_id": "0"}).json()
         assert start_res["ok"] is True
         assert any("start_vllm_31b.sh 0" in cmd[-1] for cmd in ssh_commands)
+        assert any("VLLM_MAX_MODEL_LEN=65536" in cmd[-1] for cmd in ssh_commands)
 
         stop_res = client.post("/api/llm/remote/stop").json()
         assert stop_res["ok"] is True
         assert any("stop_vllm_31b.sh" in cmd[-1] for cmd in ssh_commands)
+
+        # Verify DELETE /api/jobs/{job_id} removes the job folder and traces from disk.
+        del_res = client.delete(f"/api/jobs/{job_id}")
+        assert del_res.status_code == 200
+        assert del_res.json() == {"ok": True, "job_id": job_id}
+        assert not (tmp_path / "jobs" / job_id).exists()
+        assert client.get("/api/jobs").json()["total"] == 0
+        assert client.delete(f"/api/jobs/{job_id}").status_code == 404
+
+        # Verify POST /api/jobs/{job_id}/stop cancels a stale RUNNING job on disk so it can be deleted.
+        stale_manifest = {
+            "job_id": "job-stale-running",
+            "name": "Stale job",
+            "status": "RUNNING",
+            "created_at": "2026-12-12T00:00:00+00:00",
+            "started_at": "2026-12-12T00:00:01+00:00",
+            "finished_at": None,
+            "max_steps": 10,
+            "mode": "native",
+            "use_tunnel": False,
+            "verify_tests": False,
+            "tasks": [
+                {
+                    "task_folder": "t1",
+                    "task_key": "t1",
+                    "instance_id": "t1",
+                    "repo": "custom",
+                    "problem_statement": "hi",
+                    "status": "PENDING",
+                    "agent_status": "PENDING",
+                    "steps_count": 0,
+                    "token_totals": {},
+                    "final_answer": "",
+                    "failure_reason": None,
+                    "generated_patch": "",
+                    "verification": None,
+                    "started_at": None,
+                    "finished_at": None,
+                }
+            ],
+        }
+        (tmp_path / "jobs" / "job-stale-running").mkdir(parents=True)
+        (tmp_path / "jobs" / "job-stale-running" / "job.json").write_text(
+            json.dumps(stale_manifest), encoding="utf-8"
+        )
+        stop_job_res = client.post("/api/jobs/job-stale-running/stop")
+        assert stop_job_res.status_code == 200
+        assert stop_job_res.json()["status"] == "CANCELLED"
+        assert stop_job_res.json()["tasks"][0]["agent_status"] == "CANCELLED"
+        assert client.delete("/api/jobs/job-stale-running").status_code == 200
 
 
 def test_openai_compatible_mode_persistence_status_and_payload(tmp_path: Path, monkeypatch: Any) -> None:
@@ -505,3 +562,227 @@ def test_vllm_log_progress_parsing_and_remote_probe(tmp_path: Path, monkeypatch:
     p_stale = _parse_vllm_log_progress(stale_log, tmux_active=False, llm_reachable=False)
     assert p_stale.stage == "idle"
     assert p_stale.percent == 0
+
+
+def test_job_disk_store_save_patch_normalizes_and_confines(tmp_path: Path) -> None:
+    store = JobDiskStore(tmp_path / "jobs")
+    patch_path = store.save_patch("job-1", "task-alpha", "diff --git a/a.py b/a.py\r\n+print(1)")
+    assert patch_path == (tmp_path / "jobs" / "job-1" / "task-alpha" / "patch.diff").resolve()
+    assert patch_path.read_bytes() == b"diff --git a/a.py b/a.py\n+print(1)\n"
+
+    empty_path = store.save_patch("job-1", "task-beta", "")
+    assert empty_path.read_text(encoding="utf-8") == ""
+
+
+def test_job_manager_mode_b_persists_patch_diff_and_json_fields(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    from contextlib import contextmanager
+    import src.jobs.executor as executor_mod
+    from src.eval.models import VerificationResult
+    from src.jobs.models import JobTaskInput
+    from src.prompt.snapshot import EnvironmentSnapshot
+
+    tasks_jsonl = tmp_path / "tasks.jsonl"
+    tasks_jsonl.write_text(
+        json.dumps(
+            {
+                "instance_id": "acme__demo-1",
+                "repo": "acme/demo",
+                "base_commit": "abc123",
+                "problem_statement": "Fix demo bug.",
+                "test_patch": "diff --git a/test_demo.py b/test_demo.py\n",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    map_path = tmp_path / "task_id_map.json"
+    map_path.write_text(json.dumps({"task_1": "acme__demo-1"}), encoding="utf-8")
+
+    fake_diff = "diff --git a/demo.py b/demo.py\n--- a/demo.py\n+++ b/demo.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n"
+
+    class FakeWorkspaceMgr:
+        def __init__(self, snapshots_dir: Path, use_docker: bool = True) -> None:
+            assert use_docker is True
+
+        @contextmanager
+        def open_docker_workspace(self, eval_task: Any) -> Any:
+            yield "fake-container-1"
+
+        def build_docker_environment_snapshot(
+            self, container_id: str, workspace_name: str
+        ) -> EnvironmentSnapshot:
+            return EnvironmentSnapshot(
+                os_name="Linux",
+                python_version="3.13.0",
+                workspace_name=workspace_name,
+                tree_text="  demo.py",
+            )
+
+        def capture_docker_git_diff(self, container_id: str) -> str:
+            return fake_diff
+
+        def verify_patch(self, eval_task: Any, agent_patch: str) -> VerificationResult:
+            assert agent_patch == fake_diff
+            return VerificationResult(
+                passed=True,
+                patch_applied=True,
+                test_patch_applied=True,
+                exit_code=0,
+                output="1 passed",
+            )
+
+    monkeypatch.setattr(executor_mod, "TaskWorkspaceManager", FakeWorkspaceMgr)
+    monkeypatch.setattr(
+        executor_mod,
+        "create_default_registry",
+        lambda workspace, **kwargs: create_default_registry(tmp_path),
+    )
+
+    store = JobDiskStore(tmp_path / "jobs")
+    catalog = TaskCatalogService(
+        task_id_map_path=map_path,
+        tasks_jsonl_path=tasks_jsonl,
+        snapshots_dir=tmp_path / "snapshots",
+    )
+    manager = JobManager(
+        store=store,
+        catalog=catalog,
+        client_factory=lambda: ScriptedLLM(
+            [FakeLLMResponse(content="Fixed demo.py", finish_reason="stop")]
+        ),
+        max_workers=1,
+    )
+    manifest = manager.create_and_start_job(
+        name="Patch diff test",
+        task_inputs=[JobTaskInput(task_key="task_1")],
+        max_steps=3,
+        verify_tests=True,
+    )
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        loaded = store.load_job(manifest.job_id)
+        if loaded is not None and loaded.status in {JobStatus.COMPLETED, JobStatus.FAILED}:
+            break
+        time.sleep(0.05)
+
+    loaded = store.load_job(manifest.job_id)
+    assert loaded is not None
+    assert loaded.status == JobStatus.COMPLETED, loaded.tasks[0].failure_reason
+    task_folder = loaded.tasks[0].task_folder
+    tdir = store.task_dir(manifest.job_id, task_folder)
+
+    patch_file = tdir / "patch.diff"
+    assert patch_file.is_file()
+    assert patch_file.read_text(encoding="utf-8") == fake_diff
+
+    task_json = json.loads((tdir / "task.json").read_text(encoding="utf-8"))
+    assert task_json["generated_patch"] == fake_diff
+    job_json = json.loads((store.job_dir(manifest.job_id) / "job.json").read_text(encoding="utf-8"))
+    assert job_json["tasks"][0]["generated_patch"] == fake_diff
+
+
+def test_workspace_validation_patch_download_and_job_rerun_endpoints(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    monkeypatch.setenv("LLM_BASE_URL", "http://127.0.0.1:18999/v1")
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    subprocess.run(["git", "init"], cwd=str(workspace), capture_output=True, check=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=str(workspace), capture_output=True, check=True)
+    subprocess.run(["git", "config", "user.name", "Tester"], cwd=str(workspace), capture_output=True, check=True)
+    (workspace / "app.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=str(workspace), capture_output=True, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=str(workspace), capture_output=True, check=True)
+    # Create an unstaged edit so Mode A captures git diff cleanly.
+    (workspace / "app.py").write_text("x = 2\n", encoding="utf-8")
+
+    store = JobDiskStore(tmp_path / "jobs")
+    catalog = TaskCatalogService(
+        task_id_map_path=tmp_path / "missing_map.json",
+        tasks_jsonl_path=tmp_path / "missing_tasks.jsonl",
+        snapshots_dir=tmp_path / "missing_snaps",
+    )
+    manager = JobManager(
+        store=store,
+        catalog=catalog,
+        client_factory=lambda: ScriptedLLM(
+            [
+                FakeLLMResponse(content="Done", finish_reason="stop"),
+                FakeLLMResponse(content="Rerun done", finish_reason="stop"),
+            ]
+        ),
+        max_workers=1,
+    )
+    app = create_app(
+        job_manager=manager,
+        catalog=catalog,
+        llm_service=RemoteLLMService(dotenv_path=tmp_path / ".env"),
+        frontend_dist_dir=tmp_path / "no_dist",
+    )
+
+    with TestClient(app) as client:
+        val_ok = client.get("/api/tasks/validate-workspace", params={"path": str(workspace)}).json()
+        assert val_ok["exists"] is True
+        assert val_ok["is_dir"] is True
+        assert val_ok["is_git_repo"] is True
+
+        val_missing = client.get(
+            "/api/tasks/validate-workspace",
+            params={"path": str(tmp_path / "nope")},
+        ).json()
+        assert val_missing["exists"] is False
+
+        create_res = client.post(
+            "/api/jobs",
+            json={
+                "name": "Mode A diff job",
+                "max_steps": 3,
+                "shell_timeout_s": 45,
+                "extra_system_instructions": "Be concise.",
+                "tasks": [
+                    {
+                        "task_key": "local_1",
+                        "problem_statement": "Check app.py",
+                        "workspace_path": str(workspace),
+                    }
+                ],
+            },
+        )
+        assert create_res.status_code == 201
+        job_id = create_res.json()["job_id"]
+        task_folder = create_res.json()["tasks"][0]["task_folder"]
+
+        deadline = time.monotonic() + 5.0
+        detail: dict[str, Any] = {}
+        while time.monotonic() < deadline:
+            detail = client.get(f"/api/jobs/{job_id}").json()
+            if detail["status"] in {"COMPLETED", "FAILED"}:
+                break
+            time.sleep(0.05)
+
+        assert detail["status"] == "COMPLETED"
+        assert detail["shell_timeout_s"] == 45
+        assert detail["extra_system_instructions"] == "Be concise."
+        assert "+x = 2" in detail["tasks"][0]["generated_patch"]
+
+        patch_res = client.get(f"/api/jobs/{job_id}/tasks/{task_folder}/patch")
+        assert patch_res.status_code == 200
+        assert "+x = 2" in patch_res.text
+
+        rerun_res = client.post(f"/api/jobs/{job_id}/rerun", json={"failed_only": False})
+        assert rerun_res.status_code == 201
+        rerun_id = rerun_res.json()["job_id"]
+        assert rerun_id != job_id
+        assert "(rerun)" in rerun_res.json()["name"]
+        # Wait for rerun background task to finish before TestClient teardown.
+        deadline2 = time.monotonic() + 5.0
+        while time.monotonic() < deadline2:
+            r_detail = client.get(f"/api/jobs/{rerun_id}").json()
+            if r_detail["status"] in {"COMPLETED", "FAILED"}:
+                break
+            time.sleep(0.05)
+
