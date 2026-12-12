@@ -17,6 +17,7 @@ class AgentStatus(str, Enum):
     MAX_STEPS = "MAX_STEPS"
     STALLED = "STALLED"
     ERROR = "ERROR"
+    CANCELLED = "CANCELLED"
 
 
 @dataclass

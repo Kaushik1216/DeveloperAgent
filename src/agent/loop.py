@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Protocol
@@ -106,6 +107,7 @@ class ReactAgent:
         trajectory_path: str | Path | None = None,
         memory: MemoryManager | None = None,
         trace_sink: StepTraceSink | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> AgentState:
         """Execute the Think -> Parse -> Guard -> Act -> Observe loop until terminal state.
 
@@ -129,6 +131,10 @@ class ReactAgent:
         )
 
         while state.status == AgentStatus.RUNNING:
+            if cancel_event is not None and cancel_event.is_set():
+                state.status = AgentStatus.CANCELLED
+                state.failure_reason = "Stopped by user."
+                break
             # Enforce hard upper step bound to cap remote GPU inference time and cost.
             if state.step_index >= state.max_steps:
                 state.status = AgentStatus.MAX_STEPS
@@ -152,6 +158,10 @@ class ReactAgent:
                 step_index=state.step_index,
                 max_steps=state.max_steps,
             )
+            if cancel_event is not None and cancel_event.is_set():
+                state.status = AgentStatus.CANCELLED
+                state.failure_reason = "Stopped by user."
+                break
             # Halt cleanly as ERROR if remote LLM failed or remained over context after compaction.
             if llm_err is not None:
                 state.status = AgentStatus.ERROR
