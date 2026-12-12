@@ -1,0 +1,194 @@
+"""Typed data models for job manifests, task runs, and task catalog entries."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from enum import Enum
+from typing import Any
+
+
+class JobStatus(str, Enum):
+    """Lifecycle states for a multi-task agent execution job."""
+
+    QUEUED = "QUEUED"
+    RUNNING = "RUNNING"
+    COMPLETED = "COMPLETED"
+    PARTIAL_FAILED = "PARTIAL_FAILED"
+    FAILED = "FAILED"
+    CANCELLED = "CANCELLED"
+
+
+class TaskRunStatus(str, Enum):
+    """Execution status of a single task folder inside a job."""
+
+    PENDING = "PENDING"
+    RUNNING = "RUNNING"
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+
+
+@dataclass(frozen=True)
+class CatalogTask:
+    """Catalog descriptor pairing a standard ``task_N`` key with dataset metadata.
+
+    Exists so the frontend task picker works cleanly even when full snapshots live remotely.
+    """
+
+    task_key: str
+    instance_id: str
+    repo: str
+    base_commit: str = ""
+    problem_statement: str = ""
+    created_at: str = ""
+    has_local_spec: bool = False
+    has_local_snapshot: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize catalog entry to a JSON-compatible dictionary."""
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class JobTaskInput:
+    """Specification for one task queued inside a new job."""
+
+    task_key: str
+    instance_id: str = ""
+    repo: str = ""
+    problem_statement: str = ""
+    workspace_path: str | None = None
+
+
+@dataclass
+class TaskRunRecord:
+    """Persistent state of one task folder inside ``jobs/<job_id>/<task_folder>/task.json``."""
+
+    task_folder: str
+    task_key: str
+    instance_id: str
+    repo: str
+    problem_statement: str
+    workspace_path: str | None = None
+    status: TaskRunStatus = TaskRunStatus.PENDING
+    agent_status: str = "PENDING"
+    steps_count: int = 0
+    token_totals: dict[str, Any] = field(default_factory=dict)
+    final_answer: str = ""
+    failure_reason: str | None = None
+    generated_patch: str = ""
+    verification: dict[str, Any] | None = None
+    started_at: str | None = None
+    finished_at: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize task run record to JSON-compatible dict."""
+        data = asdict(self)
+        data["status"] = self.status.value
+        return data
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> TaskRunRecord:
+        """Reconstruct a ``TaskRunRecord`` from persisted JSON."""
+        return cls(
+            task_folder=str(data["task_folder"]),
+            task_key=str(data["task_key"]),
+            instance_id=str(data.get("instance_id", "")),
+            repo=str(data.get("repo", "")),
+            problem_statement=str(data.get("problem_statement", "")),
+            workspace_path=data.get("workspace_path"),
+            status=TaskRunStatus(data.get("status", TaskRunStatus.PENDING.value)),
+            agent_status=str(data.get("agent_status", "PENDING")),
+            steps_count=int(data.get("steps_count", 0)),
+            token_totals=dict(data.get("token_totals") or {}),
+            final_answer=str(data.get("final_answer", "")),
+            failure_reason=data.get("failure_reason"),
+            generated_patch=str(data.get("generated_patch", "")),
+            verification=data.get("verification"),
+            started_at=data.get("started_at"),
+            finished_at=data.get("finished_at"),
+        )
+
+
+@dataclass
+class JobManifest:
+    """Top-level manifest persisted at ``jobs/<job_id>/job.json``."""
+
+    job_id: str
+    name: str
+    status: JobStatus = JobStatus.QUEUED
+    created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    started_at: str | None = None
+    finished_at: str | None = None
+    max_steps: int = 25
+    mode: str = "native"
+    max_context_tokens: int | None = None
+    max_output_tokens: int | None = None
+    temperature: float | None = None
+    enable_thinking: bool | None = None
+    shell_timeout_s: int = 30
+    extra_system_instructions: str = ""
+    use_tunnel: bool = False
+    verify_tests: bool = True
+    tasks: list[TaskRunRecord] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize job manifest and nested task records to JSON-compatible dict."""
+        return {
+            "job_id": self.job_id,
+            "name": self.name,
+            "status": self.status.value,
+            "created_at": self.created_at,
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+            "max_steps": self.max_steps,
+            "mode": self.mode,
+            "max_context_tokens": self.max_context_tokens,
+            "max_output_tokens": self.max_output_tokens,
+            "temperature": self.temperature,
+            "enable_thinking": self.enable_thinking,
+            "shell_timeout_s": self.shell_timeout_s,
+            "extra_system_instructions": self.extra_system_instructions,
+            "use_tunnel": self.use_tunnel,
+            "verify_tests": self.verify_tests,
+            "tasks": [t.to_dict() for t in self.tasks],
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> JobManifest:
+        """Reconstruct a ``JobManifest`` from persisted ``job.json``."""
+        return cls(
+            job_id=str(data["job_id"]),
+            name=str(data.get("name", data["job_id"])),
+            status=JobStatus(data.get("status", JobStatus.QUEUED.value)),
+            created_at=str(data.get("created_at", "")),
+            started_at=data.get("started_at"),
+            finished_at=data.get("finished_at"),
+            max_steps=int(data.get("max_steps", 25)),
+            mode=str(data.get("mode", "native")),
+            max_context_tokens=(
+                int(data["max_context_tokens"])
+                if data.get("max_context_tokens") is not None
+                else None
+            ),
+            max_output_tokens=(
+                int(data["max_output_tokens"])
+                if data.get("max_output_tokens") is not None
+                else None
+            ),
+            temperature=(
+                float(data["temperature"])
+                if data.get("temperature") is not None
+                else None
+            ),
+            enable_thinking=(
+                bool(data["enable_thinking"])
+                if data.get("enable_thinking") is not None
+                else None
+            ),
+            shell_timeout_s=int(data.get("shell_timeout_s", 30)),
+            extra_system_instructions=str(data.get("extra_system_instructions") or ""),
+            use_tunnel=bool(data.get("use_tunnel", False)),
+            verify_tests=bool(data.get("verify_tests", True)),
+            tasks=[TaskRunRecord.from_dict(t) for t in (data.get("tasks") or [])],
+        )

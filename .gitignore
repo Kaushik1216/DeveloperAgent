@@ -4,7 +4,7 @@ __pycache__/
 *.pyc
 logs/
 results/
-jobs/
+/jobs/
 .pytest_cache/
 eval-data/
 *.visual-check.*
