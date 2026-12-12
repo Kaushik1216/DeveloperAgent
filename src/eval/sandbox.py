@@ -78,17 +78,25 @@ def _extract_test_files(test_patch: str) -> list[str]:
 
     Exists so default pytest verification runs only the task's target test files.
     """
-    files: list[str] = []
+    strict_files: list[str] = []
+    dir_fallback_files: list[str] = []
     for line in test_patch.splitlines():
         if not line.startswith("+++ b/"):
             continue
         rel = line[6:].strip()
         if not rel.endswith(".py"):
             continue
-        name = Path(rel).name
-        if (name.startswith("test_") or name.endswith("_test.py")) and rel not in files:
-            files.append(rel)
-    return files
+        p = Path(rel)
+        name = p.name
+        if (name.startswith("test_") or name.endswith("_test.py")) and rel not in strict_files:
+            strict_files.append(rel)
+        elif (
+            name != "conftest.py"
+            and any(part in {"tests", "test"} for part in p.parts[:-1])
+            and rel not in dir_fallback_files
+        ):
+            dir_fallback_files.append(rel)
+    return strict_files or dir_fallback_files
 
 
 class TaskWorkspaceManager:
@@ -102,6 +110,7 @@ class TaskWorkspaceManager:
         test_timeout_s: int = 120,
         use_docker: bool = False,
         docker_config: DockerConfig | None = None,
+        docker_manager: DockerSandboxManager | None = None,
     ) -> None:
         """Configure snapshot root, verification command, test timeout, and optional Docker sandbox."""
         self.snapshots_dir = Path(snapshots_dir).resolve()
@@ -111,7 +120,48 @@ class TaskWorkspaceManager:
         )
         self.test_timeout_s = test_timeout_s
         self.use_docker = use_docker
-        self.docker_manager = DockerSandboxManager(docker_config) if use_docker else None
+        self.docker_manager = (
+            docker_manager
+            if docker_manager is not None
+            else (DockerSandboxManager(docker_config) if use_docker else None)
+        )
+
+    def _build_scoped_test_command(self, test_patch: str) -> str:
+        """Scope default pytest command to files modified in ``test_patch`` when available."""
+        cmd = self.test_command
+        if not self._has_custom_test_command:
+            target_files = _extract_test_files(test_patch)
+            if target_files:
+                quoted = " ".join(f'"{f}"' for f in target_files)
+                cmd = f"{cmd} {quoted}"
+        return cmd
+
+    @staticmethod
+    def _build_verification_result(
+        *,
+        exit_code: int | None,
+        output: str,
+        timed_out: bool = False,
+        timeout_s: int = 120,
+    ) -> VerificationResult:
+        """Construct a canonical ``VerificationResult`` from test execution outcome."""
+        if timed_out:
+            return VerificationResult(
+                passed=False,
+                patch_applied=True,
+                test_patch_applied=True,
+                exit_code=None,
+                output=output,
+                error=f"Verification tests timed out after {timeout_s}s.",
+            )
+        return VerificationResult(
+            passed=(exit_code == 0),
+            patch_applied=True,
+            test_patch_applied=True,
+            exit_code=exit_code,
+            output=output,
+            error=None if exit_code == 0 else f"pytest exited with {exit_code}",
+        )
 
     def resolve_snapshot_path(self, repo_slug: str, instance_id: str | None = None) -> Path:
         """Locate the local snapshot (``.tgz`` archive or directory) for a task.
@@ -250,13 +300,7 @@ class TaskWorkspaceManager:
                         error=f"Ground-truth test_patch failed to apply: {apply_test.stderr.strip()}",
                     )
 
-            cmd = self.test_command
-            # Scope default pytest runs to tests added/modified by task.test_patch.
-            if not self._has_custom_test_command:
-                target_files = _extract_test_files(task.test_patch)
-                if target_files:
-                    quoted = " ".join(f'"{f}"' for f in target_files)
-                    cmd = f"{cmd} {quoted}"
+            cmd = self._build_scoped_test_command(task.test_patch)
 
             env = dict(os.environ)
             env.update({"CI": "true", "GIT_TERMINAL_PROMPT": "0", "PAGER": "cat"})
@@ -276,23 +320,17 @@ class TaskWorkspaceManager:
                 )
             except subprocess.TimeoutExpired as exc:
                 partial = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
-                return VerificationResult(
-                    passed=False,
-                    patch_applied=True,
-                    test_patch_applied=True,
+                return self._build_verification_result(
                     exit_code=None,
                     output=partial,
-                    error=f"Verification tests timed out after {self.test_timeout_s}s.",
+                    timed_out=True,
+                    timeout_s=self.test_timeout_s,
                 )
 
             combined_out = (test_proc.stdout + "\n" + test_proc.stderr).strip()
-            return VerificationResult(
-                passed=(test_proc.returncode == 0),
-                patch_applied=True,
-                test_patch_applied=True,
+            return self._build_verification_result(
                 exit_code=test_proc.returncode,
                 output=combined_out,
-                error=None if test_proc.returncode == 0 else f"pytest exited with {test_proc.returncode}",
             )
         finally:
             _safe_rmtree(temp_root)
@@ -329,12 +367,7 @@ class TaskWorkspaceManager:
                         error=f"Ground-truth test_patch failed to apply: {msg}",
                     )
 
-            cmd = self.test_command
-            if not self._has_custom_test_command:
-                target_files = _extract_test_files(task.test_patch)
-                if target_files:
-                    quoted = " ".join(f'"{f}"' for f in target_files)
-                    cmd = f"{cmd} {quoted}"
+            cmd = self._build_scoped_test_command(task.test_patch)
 
             code, out, err = self.docker_manager.exec_in_container(
                 container_id,
@@ -343,22 +376,11 @@ class TaskWorkspaceManager:
                 env={"CI": "true", "GIT_TERMINAL_PROMPT": "0", "PAGER": "cat"},
             )
             combined_out = (out + "\n" + err).strip()
-            if code == 124:
-                return VerificationResult(
-                    passed=False,
-                    patch_applied=True,
-                    test_patch_applied=True,
-                    exit_code=None,
-                    output=combined_out,
-                    error=f"Verification tests timed out after {self.test_timeout_s}s.",
-                )
-            return VerificationResult(
-                passed=(code == 0),
-                patch_applied=True,
-                test_patch_applied=True,
-                exit_code=code,
+            return self._build_verification_result(
+                exit_code=None if code == 124 else code,
                 output=combined_out,
-                error=None if code == 0 else f"pytest exited with {code}",
+                timed_out=(code == 124),
+                timeout_s=self.test_timeout_s,
             )
         finally:
             self.docker_manager.stop_container(container_id)

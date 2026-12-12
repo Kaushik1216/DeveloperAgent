@@ -214,3 +214,24 @@ def test_run_shell_success_env_and_timeout(tmp_path: Path) -> None:
     assert not timeout_res.success
     assert timeout_res.metadata["timed_out"] is True
     assert "timed out" in (timeout_res.error or "").lower()
+
+
+def test_docker_run_shell_preserves_tail_on_truncation() -> None:
+    from src.tools.docker_tools import DockerRunShellTool
+
+    class FakeContainerExec:
+        def exec_python(self, script: str, payload: dict[str, object], *, timeout_s: float = 30.0):
+            return True, "", "", {}
+
+        def exec_shell(self, command: str, *, timeout_s: float = 30.0):
+            head = "HEAD_" + ("a" * 300)
+            tail = "FAILED test_important_assertion"
+            return 1, f"{head}\n{'m' * 600}\n{tail}", "", False
+
+    tool = DockerRunShellTool("fake-cid", max_output_bytes=400, executor=FakeContainerExec())
+    res = tool.execute("pytest")
+    assert not res.success
+    assert "HEAD_" in res.output
+    assert "FAILED test_important_assertion" in res.output
+    assert "truncated" in res.output
+

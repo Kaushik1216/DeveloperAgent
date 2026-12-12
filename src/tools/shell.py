@@ -8,6 +8,7 @@ import subprocess
 import time
 from typing import Any
 
+from .formatting import cap_head_tail_output
 from .sandbox import WorkspaceSandbox
 from .schema import BaseTool, ToolParameter, ToolResult, ToolSpec
 
@@ -182,12 +183,4 @@ class RunShellTool(BaseTool):
 
         Exists because test/build failures print summaries and tracebacks at the end.
         """
-        encoded = text.encode("utf-8")
-        if len(encoded) <= self._max_output_bytes:
-            return text, False
-        head_budget = self._max_output_bytes // 3
-        tail_budget = self._max_output_bytes - head_budget
-        head = encoded[:head_budget].decode("utf-8", errors="ignore")
-        tail = encoded[-tail_budget:].decode("utf-8", errors="ignore")
-        omitted = len(encoded) - head_budget - tail_budget
-        return f"{head}\n... [truncated {omitted} bytes from shell output] ...\n{tail}", True
+        return cap_head_tail_output(text, self._max_output_bytes, label="shell output")

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import time
 import uuid
@@ -11,6 +12,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from src.prompt.snapshot import EnvironmentSnapshot
+
+_SAFE_GIT_REF_RE = re.compile(r"^[a-zA-Z0-9._/~^-]+$")
 
 
 @dataclass(frozen=True)
@@ -200,6 +203,11 @@ class DockerSandboxManager:
         else:
             raise FileNotFoundError(f"Snapshot path not found or unsupported: {source}")
 
+        # Validate base_commit before interpolating into a container shell script.
+        safe_commit = base_commit.strip()
+        if safe_commit and not _SAFE_GIT_REF_RE.fullmatch(safe_commit):
+            raise ValueError(f"Invalid git ref for base_commit: {base_commit!r}")
+
         # Normalize git state at base_commit (or HEAD fallback) inside the container.
         setup_script = (
             "set -e\n"
@@ -207,9 +215,9 @@ class DockerSandboxManager:
             "if [ -d .git ]; then\n"
             "  git config core.filemode false || true\n"
             "  TARGET_REF='HEAD'\n"
-            f"  if [ -n '{base_commit}' ] && [ '{base_commit}' != 'HEAD' ]; then\n"
-            f"    if git rev-parse --verify --quiet '{base_commit}^{{commit}}' >/dev/null 2>&1; then\n"
-            f"      TARGET_REF='{base_commit}'\n"
+            f"  if [ -n '{safe_commit}' ] && [ '{safe_commit}' != 'HEAD' ]; then\n"
+            f"    if git rev-parse --verify --quiet '{safe_commit}^{{commit}}' >/dev/null 2>&1; then\n"
+            f"      TARGET_REF='{safe_commit}'\n"
             "    fi\n"
             "  fi\n"
             "  git reset --hard \"$TARGET_REF\"\n"

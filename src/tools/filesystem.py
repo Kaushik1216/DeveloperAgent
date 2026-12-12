@@ -6,6 +6,11 @@ import difflib
 from pathlib import Path
 from typing import Any
 
+from .formatting import (
+    build_edit_mismatch_hint,
+    find_match_lines,
+    format_line_numbered_slice,
+)
 from .sandbox import WorkspaceSandbox
 from .schema import BaseTool, ToolParameter, ToolResult, ToolSpec
 
@@ -207,84 +212,20 @@ class ReadFileTool(BaseTool):
 
         text = raw.decode("utf-8", errors="replace")
         all_lines = text.splitlines()
-        total_lines = len(all_lines)
-
-        # Enforce 1-based line indexing so reported line numbers match editor conventions.
-        if start_line < 1:
-            return ToolResult(
-                tool_name=self.spec.name,
-                success=False,
-                output="",
-                error=f"start_line must be >= 1, got {start_line}.",
-            )
-
-        # Return explicit empty-file notice instead of failing start_line > total_lines.
-        if total_lines == 0:
-            return ToolResult(
-                tool_name=self.spec.name,
-                success=True,
-                output=f"File: {rel} (0 lines, empty)",
-                metadata={"path": rel, "total_lines": 0, "start_line": 1, "end_line": 0},
-            )
-
-        # Report file length when start_line overshoots EOF so model can re-request valid range.
-        if start_line > total_lines:
-            return ToolResult(
-                tool_name=self.spec.name,
-                success=False,
-                output="",
-                error=f"start_line ({start_line}) exceeds file length ({total_lines} lines) for '{rel}'.",
-            )
-
-        requested_end = end_line if end_line is not None else start_line + self._max_lines - 1
-        # Reject inverted ranges cleanly.
-        if requested_end < start_line:
-            return ToolResult(
-                tool_name=self.spec.name,
-                success=False,
-                output="",
-                error=f"end_line ({requested_end}) must be >= start_line ({start_line}).",
-            )
-
-        effective_end = min(requested_end, start_line + self._max_lines - 1, total_lines)
-        width = len(str(effective_end))
-        formatted_lines: list[str] = []
-        used_bytes = 0
-        byte_capped = False
-        actual_end = start_line - 1
-
-        for idx in range(start_line, effective_end + 1):
-            line_text = all_lines[idx - 1]
-            rendered = f"{idx:>{width}}| {line_text}"
-            rendered_bytes = len(rendered.encode("utf-8")) + 1
-            # Stop before exceeding byte cap (always keeping at least the first requested line).
-            if formatted_lines and used_bytes + rendered_bytes > self._max_bytes:
-                byte_capped = True
-                break
-            formatted_lines.append(rendered)
-            used_bytes += rendered_bytes
-            actual_end = idx
-
-        header = f"File: {rel} (lines {start_line}-{actual_end} of {total_lines})"
-        notes: list[str] = []
-        # Tell the model if output was cut by byte cap or if trailing lines remain unread.
-        if byte_capped:
-            notes.append(f"output capped at {self._max_bytes} bytes")
-        if actual_end < total_lines:
-            notes.append(f"more lines remain ({actual_end + 1}-{total_lines})")
-        footer = f"\n... [{'; '.join(notes)}]" if notes else ""
-
+        ok, output, err, metadata = format_line_numbered_slice(
+            all_lines,
+            rel_path=rel,
+            start_line=start_line,
+            end_line=end_line,
+            max_lines=self._max_lines,
+            max_bytes=self._max_bytes,
+        )
         return ToolResult(
             tool_name=self.spec.name,
-            success=True,
-            output=f"{header}\n" + "\n".join(formatted_lines) + footer,
-            metadata={
-                "path": rel,
-                "start_line": start_line,
-                "end_line": actual_end,
-                "total_lines": total_lines,
-                "truncated": byte_capped or actual_end < total_lines,
-            },
+            success=ok,
+            output=output,
+            error=err,
+            metadata=metadata,
         )
 
 
@@ -431,42 +372,13 @@ class EditFileTool(BaseTool):
 
     @staticmethod
     def _find_match_lines(text: str, needle: str) -> list[int]:
-        """Locate 1-based start lines of every occurrence of ``needle`` in ``text``.
-
-        Exists to tell the model exactly where ambiguous matches appear.
-        """
-        lines: list[int] = []
-        pos = 0
-        while True:
-            idx = text.find(needle, pos)
-            # Stop once no further occurrences exist.
-            if idx == -1:
-                break
-            line_no = text.count("\n", 0, idx) + 1
-            lines.append(line_no)
-            pos = idx + max(1, len(needle))
-        return lines
+        """Locate 1-based start lines of every occurrence of ``needle`` in ``text``."""
+        return find_match_lines(text, needle)
 
     @staticmethod
     def _build_mismatch_hint(text: str, needle: str) -> str:
-        """Suggest line numbers matching the first non-empty line of a failed ``old_str``.
-
-        Exists to cut down repeated edit retries when indentation or context slightly differs.
-        """
-        first_non_empty = next((ln.strip() for ln in needle.splitlines() if ln.strip()), "")
-        # Skip hint generation when needle contains only whitespace.
-        if not first_non_empty:
-            return ""
-        candidate_lines = [
-            i + 1
-            for i, line in enumerate(text.splitlines())
-            if first_non_empty in line
-        ]
-        # Return up to 5 candidate line numbers if the anchor snippet appears in the file.
-        if candidate_lines:
-            shown = ", ".join(str(n) for n in candidate_lines[:5])
-            return f" Hint: '{first_non_empty[:60]}' appears near line(s) {shown}; re-read those lines first."
-        return ""
+        """Suggest line numbers matching the first non-empty line of a failed ``old_str``."""
+        return build_edit_mismatch_hint(text, needle)
 
 
 class WriteFileTool(BaseTool):

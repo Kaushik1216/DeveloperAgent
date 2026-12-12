@@ -163,8 +163,6 @@ class SearchCodeTool(BaseTool):
             "never",
             "--path-separator",
             "/",
-            "--max-columns",
-            str(self._max_line_chars),
         ]
         for ignored in sorted(self._sandbox.ignore_dirs):
             cmd.extend(["--glob", f"!{ignored}"])
