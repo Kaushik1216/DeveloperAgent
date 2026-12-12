@@ -56,7 +56,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </nav>
       </div>
 
-      <div className="sidebar-footer">
+      <div
+        className="sidebar-footer"
+        role="button"
+        tabIndex={0}
+        onClick={() => onSelectView("llm")}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") onSelectView("llm");
+        }}
+        style={{ cursor: "pointer" }}
+        title="Click to open LLM & Config"
+      >
         <div className="row-between">
           <span className="mono" style={{ fontSize: "0.75rem", color: "var(--text-muted)" }}>
             LLM Mode

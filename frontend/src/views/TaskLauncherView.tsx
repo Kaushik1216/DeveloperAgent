@@ -1,43 +1,97 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { apiClient } from "../api/client";
-import type { CatalogTask, JobManifest, LLMMode, TaskSelectionItem } from "../types/api";
+import { CopyButton } from "../components/CopyButton";
+import type {
+  CatalogTask,
+  JobManifest,
+  LLMConfigDTO,
+  LLMStatusResponse,
+  TaskSelectionItem,
+  WorkspaceValidationResponse,
+} from "../types/api";
 
 interface TaskLauncherViewProps {
   tasks: CatalogTask[];
   repos: string[];
-  llmMode?: LLMMode;
+  llmStatus: LLMStatusResponse | null;
+  onOpenLLMConfig: () => void;
   onJobCreated: (job: JobManifest) => void;
 }
+
+const PROMPT_TEMPLATES: Array<{ label: string; text: string }> = [
+  {
+    label: "Fix failing tests",
+    text: "Run pytest to identify the failing test(s), inspect the relevant source files, fix the root cause with minimal edits, and re-run pytest to verify all tests pass.",
+  },
+  {
+    label: "Debug & patch bug",
+    text: "Investigate the reported issue in the repository, locate the responsible module, apply a minimal fix, and run existing tests plus a regression check.",
+  },
+  {
+    label: "Add unit tests",
+    text: "Inspect the target module, identify untested edge cases, add clean unit tests following existing test conventions, and verify they pass with pytest.",
+  },
+];
 
 export const TaskLauncherView: React.FC<TaskLauncherViewProps> = ({
   tasks,
   repos,
-  llmMode = "remote_vllm",
+  llmStatus,
+  onOpenLLMConfig,
   onJobCreated,
 }) => {
+  const llmMode = llmStatus?.llm_mode ?? "remote_vllm";
   const [search, setSearch] = useState("");
   const [repoFilter, setRepoFilter] = useState<string>("");
+  const [localOnly, setLocalOnly] = useState(false);
   const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
   const [customTasks, setCustomTasks] = useState<TaskSelectionItem[]>([]);
+  const [previewTask, setPreviewTask] = useState<CatalogTask | null>(null);
 
   // Custom local workspace task inputs
   const [customKey, setCustomKey] = useState("custom_1");
   const [customWorkspace, setCustomWorkspace] = useState("");
   const [customPrompt, setCustomPrompt] = useState("");
+  const [wsValidation, setWsValidation] = useState<WorkspaceValidationResponse | null>(null);
+  const [validatingWs, setValidatingWs] = useState(false);
 
   // Job launch config
   const [jobName, setJobName] = useState("");
   const [maxSteps, setMaxSteps] = useState(25);
   const [mode, setMode] = useState<"native" | "text_react">("native");
+  const [maxContextTokens, setMaxContextTokens] = useState<number | null>(null);
+  const [maxOutputTokens, setMaxOutputTokens] = useState<number | null>(null);
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [temperatureOverride, setTemperatureOverride] = useState<string>("");
+  const [thinkingOverride, setThinkingOverride] = useState<"default" | "true" | "false">("default");
+  const [shellTimeoutS, setShellTimeoutS] = useState<number>(30);
+  const [extraInstructions, setExtraInstructions] = useState<string>("");
+  const [envConfig, setEnvConfig] = useState<LLMConfigDTO | null>(null);
   const [useTunnel, setUseTunnel] = useState(false);
   const [verifyTests, setVerifyTests] = useState(true);
   const [launching, setLaunching] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  useEffect(() => {
+    apiClient
+      .getLLMConfig()
+      .then(setEnvConfig)
+      .catch(() => {
+        /* ignore if backend unavailable */
+      });
+  }, []);
+
+  const envContextDefault = envConfig?.llm_max_context_tokens ?? 32768;
+  const envOutputDefault = envConfig?.llm_max_output_tokens ?? 4096;
+  const effectiveContext = maxContextTokens ?? envContextDefault;
+  const effectiveOutput = maxOutputTokens ?? envOutputDefault;
+  const effectivePromptBudget = Math.max(1024, effectiveContext - effectiveOutput - 512);
+
   const filteredTasks = useMemo(() => {
     const q = search.trim().toLowerCase();
     return tasks.filter((t) => {
       if (repoFilter && t.repo !== repoFilter) return false;
+      if (localOnly && !t.has_local_snapshot) return false;
       if (!q) return true;
       return (
         t.task_key.toLowerCase().includes(q) ||
@@ -46,12 +100,37 @@ export const TaskLauncherView: React.FC<TaskLauncherViewProps> = ({
         t.problem_statement.toLowerCase().includes(q)
       );
     });
-  }, [tasks, search, repoFilter]);
+  }, [tasks, search, repoFilter, localOnly]);
+
+  const localReadyCount = useMemo(
+    () => tasks.filter((t) => t.has_local_snapshot).length,
+    [tasks]
+  );
 
   const toggleSelect = (taskKey: string) => {
     setSelectedKeys((prev) =>
       prev.includes(taskKey) ? prev.filter((k) => k !== taskKey) : [...prev, taskKey]
     );
+  };
+
+  const handleValidateWorkspace = async () => {
+    if (!customWorkspace.trim()) return;
+    setValidatingWs(true);
+    try {
+      const res = await apiClient.validateWorkspace(customWorkspace.trim());
+      setWsValidation(res);
+    } catch (err) {
+      setWsValidation({
+        exists: false,
+        is_dir: false,
+        is_git_repo: false,
+        git_branch: "",
+        resolved_path: customWorkspace.trim(),
+        message: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setValidatingWs(false);
+    }
   };
 
   const addCustomTask = () => {
@@ -90,6 +169,11 @@ export const TaskLauncherView: React.FC<TaskLauncherViewProps> = ({
       return;
     }
 
+    const parsedTemp =
+      temperatureOverride.trim() !== "" && Number.isFinite(Number(temperatureOverride))
+        ? Number(temperatureOverride)
+        : null;
+
     setLaunching(true);
     setError(null);
     try {
@@ -98,6 +182,13 @@ export const TaskLauncherView: React.FC<TaskLauncherViewProps> = ({
         tasks: allTasks,
         max_steps: maxSteps,
         mode,
+        max_context_tokens: maxContextTokens,
+        max_output_tokens: maxOutputTokens,
+        temperature: parsedTemp,
+        enable_thinking:
+          thinkingOverride === "default" ? null : thinkingOverride === "true",
+        shell_timeout_s: shellTimeoutS,
+        extra_system_instructions: extraInstructions.trim(),
         use_tunnel: llmMode === "openai_compatible" ? false : useTunnel,
         verify_tests: verifyTests,
       });
@@ -111,6 +202,8 @@ export const TaskLauncherView: React.FC<TaskLauncherViewProps> = ({
     }
   };
 
+  const totalSelected = selectedKeys.length + customTasks.length;
+
   return (
     <div>
       <div className="page-header">
@@ -122,11 +215,27 @@ export const TaskLauncherView: React.FC<TaskLauncherViewProps> = ({
           </p>
         </div>
         <div className="row-gap">
-          <span className="badge badge-run">
-            {selectedKeys.length + customTasks.length} selected
-          </span>
+          <span className="badge badge-run">{totalSelected} selected</span>
         </div>
       </div>
+
+      {llmStatus && !llmStatus.llm_reachable && (
+        <div
+          className="alert-banner row-between"
+          style={{ borderColor: "rgba(251,191,36,0.45)", color: "#fde68a" }}
+        >
+          <span>
+            LLM endpoint is currently <strong>OFFLINE</strong>
+            {llmStatus.error ? ` (${llmStatus.error})` : ""}.{" "}
+            {llmMode === "remote_vllm" && !useTunnel
+              ? "Start tunnel / vLLM or enable auto-tunnel below before running."
+              : "Check your LLM provider settings before launching."}
+          </span>
+          <button type="button" className="pill-btn" onClick={onOpenLLMConfig}>
+            Open LLM &amp; Config &rarr;
+          </button>
+        </div>
+      )}
 
       {error && (
         <div className="alert-banner" style={{ borderColor: "rgba(251,113,133,0.45)", color: "#fda4af" }}>
@@ -144,7 +253,18 @@ export const TaskLauncherView: React.FC<TaskLauncherViewProps> = ({
                 className="pill-btn"
                 onClick={() => setSelectedKeys(filteredTasks.slice(0, 10).map((t) => t.task_key))}
               >
-                Select First 10
+                First 10
+              </button>
+              <button
+                type="button"
+                className="pill-btn"
+                onClick={() =>
+                  setSelectedKeys((prev) =>
+                    Array.from(new Set([...prev, ...filteredTasks.map((t) => t.task_key)]))
+                  )
+                }
+              >
+                Select All ({filteredTasks.length})
               </button>
               <button type="button" className="pill-btn" onClick={() => setSelectedKeys([])}>
                 Clear
@@ -155,7 +275,7 @@ export const TaskLauncherView: React.FC<TaskLauncherViewProps> = ({
           <div style={{ marginBottom: "0.7rem" }}>
             <input
               className="input-glass"
-              placeholder="Search by task_key (e.g. task_1), instance_id (fastapi_15661), or repo..."
+              placeholder="Search by task_key (e.g. task_1), instance_id (fastapi_15661), repo, or problem text..."
               value={search}
               onChange={(e) => setSearch(e.target.value)}
             />
@@ -179,48 +299,73 @@ export const TaskLauncherView: React.FC<TaskLauncherViewProps> = ({
                 {r}
               </button>
             ))}
+            {localReadyCount > 0 && (
+              <button
+                type="button"
+                className={`pill-btn ${localOnly ? "active" : ""}`}
+                onClick={() => setLocalOnly((v) => !v)}
+              >
+                Local Ready ({localReadyCount})
+              </button>
+            )}
           </div>
 
           <div className="task-list-scroll">
-            {filteredTasks.map((t) => {
-              const isSelected = selectedKeys.includes(t.task_key);
-              return (
-                <div
-                  key={t.task_key}
-                  className={`task-row ${isSelected ? "selected" : ""}`}
-                  onClick={() => toggleSelect(t.task_key)}
-                >
-                  <div className="row-gap">
-                    <input
-                      type="checkbox"
-                      checked={isSelected}
-                      onChange={() => toggleSelect(t.task_key)}
-                      onClick={(e) => e.stopPropagation()}
-                    />
-                    <div>
-                      <div className="row-gap">
-                        <span className="mono" style={{ fontWeight: 700, color: "var(--accent)" }}>
-                          {t.task_key}
-                        </span>
-                        <span className="mono" style={{ fontSize: "0.82rem" }}>
-                          {t.instance_id}
-                        </span>
-                      </div>
-                      {t.problem_statement && (
-                        <div style={{ fontSize: "0.78rem", color: "var(--text-muted)", marginTop: "0.18rem" }}>
-                          {t.problem_statement.slice(0, 110)}
-                          {t.problem_statement.length > 110 ? "..." : ""}
+            {filteredTasks.length === 0 ? (
+              <div style={{ color: "var(--text-muted)", fontSize: "0.84rem", padding: "0.6rem" }}>
+                No catalog tasks match the current search/filter.
+              </div>
+            ) : (
+              filteredTasks.map((t) => {
+                const isSelected = selectedKeys.includes(t.task_key);
+                return (
+                  <div
+                    key={t.task_key}
+                    className={`task-row ${isSelected ? "selected" : ""}`}
+                    onClick={() => toggleSelect(t.task_key)}
+                  >
+                    <div className="row-gap" style={{ minWidth: 0, flex: 1 }}>
+                      <input
+                        type="checkbox"
+                        checked={isSelected}
+                        onChange={() => toggleSelect(t.task_key)}
+                        onClick={(e) => e.stopPropagation()}
+                      />
+                      <div style={{ minWidth: 0 }}>
+                        <div className="row-gap">
+                          <span className="mono" style={{ fontWeight: 700, color: "var(--accent)" }}>
+                            {t.task_key}
+                          </span>
+                          <span className="mono" style={{ fontSize: "0.82rem" }}>
+                            {t.instance_id}
+                          </span>
                         </div>
-                      )}
+                        {t.problem_statement && (
+                          <div style={{ fontSize: "0.78rem", color: "var(--text-muted)", marginTop: "0.18rem" }}>
+                            {t.problem_statement.slice(0, 110)}
+                            {t.problem_statement.length > 110 ? "..." : ""}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                    <div className="row-gap" style={{ flexShrink: 0 }}>
+                      <span className="nav-pill">{t.repo}</span>
+                      {t.has_local_snapshot && <span className="badge badge-ok">LOCAL</span>}
+                      <button
+                        type="button"
+                        className="pill-btn"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setPreviewTask(t);
+                        }}
+                      >
+                        Details
+                      </button>
                     </div>
                   </div>
-                  <div className="row-gap">
-                    <span className="nav-pill">{t.repo}</span>
-                    {t.has_local_snapshot && <span className="badge badge-ok">LOCAL</span>}
-                  </div>
-                </div>
-              );
-            })}
+                );
+              })
+            )}
           </div>
         </div>
 
@@ -241,15 +386,57 @@ export const TaskLauncherView: React.FC<TaskLauncherViewProps> = ({
               </div>
               <div>
                 <label className="field-label">Local Workspace Path</label>
-                <input
-                  className="input-glass mono"
-                  value={customWorkspace}
-                  onChange={(e) => setCustomWorkspace(e.target.value)}
-                  placeholder="C:\path\to\repo"
-                />
+                <div className="row-gap" style={{ flexWrap: "nowrap" }}>
+                  <input
+                    className="input-glass mono"
+                    value={customWorkspace}
+                    onChange={(e) => {
+                      setCustomWorkspace(e.target.value);
+                      setWsValidation(null);
+                    }}
+                    placeholder="C:\path\to\repo"
+                  />
+                  <button
+                    type="button"
+                    className="pill-btn"
+                    style={{ whiteSpace: "nowrap" }}
+                    disabled={validatingWs || !customWorkspace.trim()}
+                    onClick={() => void handleValidateWorkspace()}
+                  >
+                    {validatingWs ? "Checking…" : "Validate"}
+                  </button>
+                </div>
+                {wsValidation && (
+                  <div
+                    style={{
+                      marginTop: "0.35rem",
+                      fontSize: "0.76rem",
+                      color: wsValidation.is_dir ? "var(--emerald)" : "var(--rose)",
+                    }}
+                  >
+                    {wsValidation.is_dir ? "✓" : "✗"} {wsValidation.message}
+                  </div>
+                )}
               </div>
               <div>
-                <label className="field-label">Problem Statement / Task Prompt</label>
+                <div className="row-between" style={{ marginBottom: "0.3rem" }}>
+                  <label className="field-label" style={{ marginBottom: 0 }}>
+                    Problem Statement / Task Prompt
+                  </label>
+                  <div className="row-gap">
+                    {PROMPT_TEMPLATES.map((tpl) => (
+                      <button
+                        key={tpl.label}
+                        type="button"
+                        className="pill-btn"
+                        style={{ fontSize: "0.7rem", padding: "0.2rem 0.5rem" }}
+                        onClick={() => setCustomPrompt(tpl.text)}
+                      >
+                        {tpl.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
                 <textarea
                   className="textarea-glass"
                   value={customPrompt}
@@ -266,7 +453,7 @@ export const TaskLauncherView: React.FC<TaskLauncherViewProps> = ({
               <div style={{ marginTop: "0.75rem", display: "flex", flexDirection: "column", gap: "0.4rem" }}>
                 {customTasks.map((ct, i) => (
                   <div key={`${ct.task_key}-${i}`} className="glass-subcard row-between">
-                    <div>
+                    <div style={{ minWidth: 0 }}>
                       <span className="mono" style={{ color: "var(--emerald)", fontWeight: 700 }}>
                         {ct.task_key}
                       </span>{" "}
@@ -302,6 +489,18 @@ export const TaskLauncherView: React.FC<TaskLauncherViewProps> = ({
               <div className="form-grid">
                 <div>
                   <label className="field-label">Max ReAct Steps</label>
+                  <div className="row-gap" style={{ marginBottom: "0.4rem" }}>
+                    {[15, 25, 40, 60].map((s) => (
+                      <button
+                        key={s}
+                        type="button"
+                        className={`pill-btn ${maxSteps === s ? "active" : ""}`}
+                        onClick={() => setMaxSteps(s)}
+                      >
+                        {s}
+                      </button>
+                    ))}
+                  </div>
                   <input
                     type="number"
                     min={1}
@@ -322,6 +521,174 @@ export const TaskLauncherView: React.FC<TaskLauncherViewProps> = ({
                     <option value="text_react">text_react (&lt;tool_call&gt;)</option>
                   </select>
                 </div>
+              </div>
+
+              {envConfig && (
+                <div className="glass-subcard" style={{ fontSize: "0.78rem" }}>
+                  <div className="row-between" style={{ marginBottom: "0.35rem" }}>
+                    <span className="field-label" style={{ marginBottom: 0 }}>
+                      Active <code>.env</code> Defaults
+                    </span>
+                    <span className="mono" style={{ color: "var(--accent)" }}>
+                      {envConfig.llm_model}
+                    </span>
+                  </div>
+                  <div className="row-gap" style={{ color: "var(--text-muted)", flexWrap: "wrap" }}>
+                    <span>
+                      ctx: <strong className="mono">{envConfig.llm_max_context_tokens.toLocaleString()}</strong>
+                    </span>
+                    <span>&middot;</span>
+                    <span>
+                      out: <strong className="mono">{envConfig.llm_max_output_tokens.toLocaleString()}</strong>
+                    </span>
+                    <span>&middot;</span>
+                    <span>
+                      temp: <strong className="mono">{envConfig.llm_temperature}</strong>
+                    </span>
+                    <span>&middot;</span>
+                    <span>
+                      thinking: <strong className="mono">{envConfig.llm_enable_thinking ? "on" : "off"}</strong>
+                    </span>
+                  </div>
+                  <div
+                    className="mono"
+                    style={{ marginTop: "0.25rem", fontSize: "0.72rem", color: "var(--text-muted)", wordBreak: "break-all" }}
+                  >
+                    {envConfig.llm_base_url}
+                  </div>
+                </div>
+              )}
+
+              <div>
+                <label className="field-label">
+                  Context Length{" "}
+                  <span className="mono" style={{ color: "var(--accent)", fontWeight: 500 }}>
+                    {maxContextTokens
+                      ? `(${maxContextTokens.toLocaleString()} tokens)`
+                      : `(from .env: ${envContextDefault.toLocaleString()})`}
+                  </span>
+                </label>
+                <div className="row-gap">
+                  {[
+                    { label: "Default (.env)", value: null },
+                    { label: "16K", value: 16384 },
+                    { label: "32K", value: 32768 },
+                    { label: "64K", value: 65536 },
+                    { label: "128K", value: 131072 },
+                    { label: "256K", value: 262144 },
+                  ].map((opt) => (
+                    <button
+                      key={opt.label}
+                      type="button"
+                      className={`pill-btn ${maxContextTokens === opt.value ? "active" : ""}`}
+                      onClick={() => setMaxContextTokens(opt.value)}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <label className="field-label">
+                  Max Output Tokens{" "}
+                  <span className="mono" style={{ color: "var(--accent)", fontWeight: 500 }}>
+                    {maxOutputTokens
+                      ? `(${maxOutputTokens.toLocaleString()} tokens)`
+                      : `(from .env: ${envOutputDefault.toLocaleString()})`}
+                  </span>
+                </label>
+                <div className="row-gap">
+                  {[
+                    { label: "Default (.env)", value: null },
+                    { label: "4K", value: 4096 },
+                    { label: "8K", value: 8192 },
+                    { label: "16K", value: 16384 },
+                    { label: "32K", value: 32768 },
+                  ].map((opt) => (
+                    <button
+                      key={opt.label}
+                      type="button"
+                      className={`pill-btn ${maxOutputTokens === opt.value ? "active" : ""}`}
+                      onClick={() => setMaxOutputTokens(opt.value)}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+                <div style={{ marginTop: "0.35rem", fontSize: "0.74rem", color: "var(--text-muted)" }}>
+                  Effective prompt budget:{" "}
+                  <span className="mono" style={{ color: "var(--emerald)" }}>
+                    {effectivePromptBudget.toLocaleString()} tokens
+                  </span>{" "}
+                  ({effectiveContext.toLocaleString()} &minus; {effectiveOutput.toLocaleString()} &minus; 512)
+                </div>
+              </div>
+
+              <div>
+                <button
+                  type="button"
+                  className="pill-btn"
+                  onClick={() => setShowAdvanced((v) => !v)}
+                >
+                  {showAdvanced ? "Hide Advanced Options ▲" : "Show Advanced Options (Temp, Timeout, Instructions) ▼"}
+                </button>
+                {showAdvanced && (
+                  <div className="glass-subcard" style={{ marginTop: "0.6rem", display: "flex", flexDirection: "column", gap: "0.65rem" }}>
+                    <div className="form-grid">
+                      <div>
+                        <label className="field-label">Temperature Override (blank = .env)</label>
+                        <input
+                          type="number"
+                          step="0.1"
+                          min={0}
+                          max={2}
+                          className="input-glass mono"
+                          placeholder={String(envConfig?.llm_temperature ?? 0)}
+                          value={temperatureOverride}
+                          onChange={(e) => setTemperatureOverride(e.target.value)}
+                        />
+                      </div>
+                      <div>
+                        <label className="field-label">Shell Tool Timeout (sec)</label>
+                        <input
+                          type="number"
+                          min={5}
+                          max={300}
+                          className="input-glass mono"
+                          value={shellTimeoutS}
+                          onChange={(e) => setShellTimeoutS(Math.max(5, Math.min(300, Number(e.target.value) || 30)))}
+                        />
+                      </div>
+                      {llmMode === "remote_vllm" && (
+                        <div>
+                          <label className="field-label">Enable Thinking Override</label>
+                          <select
+                            className="select-glass mono"
+                            value={thinkingOverride}
+                            onChange={(e) =>
+                              setThinkingOverride(e.target.value as "default" | "true" | "false")
+                            }
+                          >
+                            <option value="default">Default (.env)</option>
+                            <option value="true">Force On (true)</option>
+                            <option value="false">Force Off (false)</option>
+                          </select>
+                        </div>
+                      )}
+                    </div>
+                    <div>
+                      <label className="field-label">Extra System Instructions (optional)</label>
+                      <textarea
+                        className="textarea-glass"
+                        style={{ minHeight: "68px" }}
+                        value={extraInstructions}
+                        onChange={(e) => setExtraInstructions(e.target.value)}
+                        placeholder="e.g. Always run `pytest -q tests/` before concluding. Keep edits minimal."
+                      />
+                    </div>
+                  </div>
+                )}
               </div>
 
               {llmMode === "openai_compatible" ? (
@@ -351,19 +718,73 @@ export const TaskLauncherView: React.FC<TaskLauncherViewProps> = ({
               <button
                 type="button"
                 className="btn btn-primary"
-                disabled={launching || selectedKeys.length + customTasks.length === 0}
+                disabled={launching || totalSelected === 0}
                 onClick={handleLaunch}
               >
                 {launching
                   ? "Creating Disk Folder & Launching..."
-                  : `Create & Run Job (${selectedKeys.length + customTasks.length} Task${
-                      selectedKeys.length + customTasks.length === 1 ? "" : "s"
-                    })`}
+                  : `Create & Run Job (${totalSelected} Task${totalSelected === 1 ? "" : "s"})`}
               </button>
             </div>
           </div>
         </div>
       </div>
+
+      {previewTask && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setPreviewTask(null)}
+        >
+          <div
+            className="modal-card"
+            style={{ maxWidth: "700px" }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="row-between" style={{ marginBottom: "0.65rem" }}>
+              <div className="row-gap">
+                <span className="mono" style={{ fontWeight: 700, color: "var(--accent)" }}>
+                  {previewTask.task_key}
+                </span>
+                <span className="mono" style={{ fontWeight: 600 }}>
+                  {previewTask.instance_id}
+                </span>
+                <span className="nav-pill">{previewTask.repo}</span>
+              </div>
+              <button type="button" className="pill-btn" onClick={() => setPreviewTask(null)}>
+                Close
+              </button>
+            </div>
+            <div className="row-gap" style={{ fontSize: "0.78rem", color: "var(--text-muted)", marginBottom: "0.75rem" }}>
+              <span>base_commit: <code className="mono">{previewTask.base_commit || "HEAD"}</code></span>
+              <span>&middot;</span>
+              <span>spec: {previewTask.has_local_spec ? "local" : "remote-only"}</span>
+              <span>&middot;</span>
+              <span>snapshot: {previewTask.has_local_snapshot ? "local" : "not downloaded"}</span>
+            </div>
+            <div className="row-between" style={{ marginBottom: "0.3rem" }}>
+              <span className="field-label" style={{ marginBottom: 0 }}>Problem Statement</span>
+              <CopyButton text={previewTask.problem_statement} />
+            </div>
+            <pre className="code-block" style={{ maxHeight: "340px" }}>
+              {previewTask.problem_statement || "(No local problem_statement — exists only in remote tasks.jsonl)"}
+            </pre>
+            <div className="row-gap" style={{ justifyContent: "flex-end", marginTop: "0.9rem" }}>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => {
+                  toggleSelect(previewTask.task_key);
+                  setPreviewTask(null);
+                }}
+              >
+                {selectedKeys.includes(previewTask.task_key) ? "Remove from Selection" : "Select Task"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

@@ -1,5 +1,7 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { apiClient, subscribeJobStream } from "../api/client";
+import { CopyButton } from "../components/CopyButton";
+import { PatchDiffViewer } from "../components/PatchDiffViewer";
 import { StatusBadge } from "../components/StatusBadge";
 import type { JobManifest, StepTraceEvent } from "../types/api";
 
@@ -11,6 +13,7 @@ interface ObservabilityViewProps {
 }
 
 type InspectorTab = "tools" | "prompt" | "memory" | "llm" | "raw";
+type StepFilter = "all" | "errors" | "mutating";
 
 export const ObservabilityView: React.FC<ObservabilityViewProps> = ({
   jobs,
@@ -21,8 +24,15 @@ export const ObservabilityView: React.FC<ObservabilityViewProps> = ({
   const [steps, setSteps] = useState<StepTraceEvent[]>([]);
   const [taskDir, setTaskDir] = useState<string>("");
   const [selectedStepIdx, setSelectedStepIdx] = useState<number>(1);
+  const [autoFollow, setAutoFollow] = useState<boolean>(true);
+  const [stepFilter, setStepFilter] = useState<StepFilter>("all");
+  const [showTaskSummary, setShowTaskSummary] = useState<boolean>(false);
+  const [expandedMsgs, setExpandedMsgs] = useState<Record<number, boolean>>({});
   const [tab, setTab] = useState<InspectorTab>("tools");
   const [liveConnected, setLiveConnected] = useState(false);
+
+  const autoFollowRef = useRef(autoFollow);
+  autoFollowRef.current = autoFollow;
 
   const activeJob = useMemo(
     () => jobs.find((j) => j.job_id === selectedJobId) ?? jobs[0] ?? null,
@@ -38,6 +48,12 @@ export const ObservabilityView: React.FC<ObservabilityViewProps> = ({
     );
   }, [activeJob, selectedTaskFolder]);
 
+  // Reset per-task UI state when switching tasks.
+  useEffect(() => {
+    setAutoFollow(true);
+    setExpandedMsgs({});
+  }, [activeJob?.job_id, activeTask?.task_folder]);
+
   // Load persisted step_*.json files from disk whenever job or task changes.
   useEffect(() => {
     if (!activeJob || !activeTask) {
@@ -52,11 +68,11 @@ export const ObservabilityView: React.FC<ObservabilityViewProps> = ({
         setSteps(res.items);
         setTaskDir(res.task_dir);
         if (res.items.length > 0) {
-          setSelectedStepIdx((prev) =>
-            res.items.some((s) => s.step_index === prev)
-              ? prev
-              : res.items[res.items.length - 1].step_index
-          );
+          const latestIdx = res.items[res.items.length - 1].step_index;
+          setSelectedStepIdx((prev) => {
+            if (autoFollowRef.current) return latestIdx;
+            return res.items.some((s) => s.step_index === prev) ? prev : latestIdx;
+          });
         }
       } catch {
         /* ignore transient poll error */
@@ -86,12 +102,13 @@ export const ObservabilityView: React.FC<ObservabilityViewProps> = ({
         if (ev.task_id !== activeTask.instance_id && ev.task_id !== activeTask.task_key) return;
         setSteps((prev) => {
           const exists = prev.some((p) => p.step_index === ev.step_index);
-          const next = exists
+          return exists
             ? prev.map((p) => (p.step_index === ev.step_index ? ev : p))
             : [...prev, ev].sort((a, b) => a.step_index - b.step_index);
-          return next;
         });
-        setSelectedStepIdx(ev.step_index);
+        if (autoFollowRef.current) {
+          setSelectedStepIdx(ev.step_index);
+        }
       },
       onError: () => setLiveConnected(false),
     });
@@ -101,9 +118,35 @@ export const ObservabilityView: React.FC<ObservabilityViewProps> = ({
     };
   }, [activeJob?.job_id, activeJob?.status, activeTask?.task_folder]);
 
+  const filteredSteps = useMemo(() => {
+    if (stepFilter === "errors") {
+      return steps.filter(
+        (s) => Boolean(s.parse_error) || s.tool_executions.some((t) => !t.success)
+      );
+    }
+    if (stepFilter === "mutating") {
+      return steps.filter((s) =>
+        s.tool_executions.some((t) =>
+          ["edit_file", "write_file", "run_shell"].includes(t.tool_name)
+        )
+      );
+    }
+    return steps;
+  }, [steps, stepFilter]);
+
   const currentStep = useMemo(
-    () => steps.find((s) => s.step_index === selectedStepIdx) ?? steps[steps.length - 1] ?? null,
-    [steps, selectedStepIdx]
+    () =>
+      filteredSteps.find((s) => s.step_index === selectedStepIdx) ??
+      steps.find((s) => s.step_index === selectedStepIdx) ??
+      filteredSteps[filteredSteps.length - 1] ??
+      steps[steps.length - 1] ??
+      null,
+    [steps, filteredSteps, selectedStepIdx]
+  );
+
+  const currentStepPos = useMemo(
+    () => (currentStep ? filteredSteps.findIndex((s) => s.step_index === currentStep.step_index) : -1),
+    [filteredSteps, currentStep]
   );
 
   if (!activeJob) {
@@ -130,8 +173,24 @@ export const ObservabilityView: React.FC<ObservabilityViewProps> = ({
         <div className="row-gap">
           <StatusBadge status={activeJob.status} />
           {liveConnected && (activeJob.status === "RUNNING" || activeJob.status === "QUEUED") ? (
-            <span className="nav-pill">SSE Live</span>
+            <span className="nav-pill" style={{ color: "var(--emerald)" }}>● SSE Live</span>
           ) : null}
+          <button
+            type="button"
+            className={`pill-btn ${autoFollow ? "active" : ""}`}
+            onClick={() => {
+              setAutoFollow((v) => {
+                const next = !v;
+                if (next && steps.length > 0) {
+                  setSelectedStepIdx(steps[steps.length - 1].step_index);
+                }
+                return next;
+              });
+            }}
+            title="Automatically jump to newest step as it arrives"
+          >
+            Auto-follow: {autoFollow ? "ON" : "OFF"}
+          </button>
           <span className="nav-pill">{steps.length} step JSON(s)</span>
         </div>
       </div>
@@ -170,27 +229,132 @@ export const ObservabilityView: React.FC<ObservabilityViewProps> = ({
             </select>
           </div>
         </div>
+
+        {activeTask && (
+          <div style={{ marginTop: "0.75rem", paddingTop: "0.65rem", borderTop: "1px solid var(--glass-border)" }}>
+            <div className="row-between">
+              <div className="row-gap" style={{ flexWrap: "wrap" }}>
+                <StatusBadge status={activeTask.status} />
+                <span className="nav-pill">agent: {activeTask.agent_status}</span>
+                {activeTask.token_totals?.total_tokens ? (
+                  <span className="nav-pill">
+                    {activeTask.token_totals.total_tokens.toLocaleString()} total tok
+                  </span>
+                ) : null}
+                {activeTask.verification && (
+                  <span
+                    className="nav-pill"
+                    style={{ color: activeTask.verification.passed ? "var(--emerald)" : "var(--rose)" }}
+                  >
+                    tests: {activeTask.verification.passed ? "passed" : "failed"}
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                className="pill-btn"
+                onClick={() => setShowTaskSummary((v) => !v)}
+              >
+                {showTaskSummary ? "Hide Task Outcome & Prompt ▲" : "Show Task Outcome & Prompt ▼"}
+              </button>
+            </div>
+            {activeTask.failure_reason && (
+              <div style={{ marginTop: "0.4rem", fontSize: "0.8rem", color: "var(--rose)" }}>
+                {activeTask.failure_reason}
+              </div>
+            )}
+            {showTaskSummary && (
+              <div style={{ marginTop: "0.7rem", display: "flex", flexDirection: "column", gap: "0.6rem" }}>
+                <div className="glass-subcard">
+                  <div className="row-between">
+                    <span className="field-label" style={{ marginBottom: 0 }}>Problem Statement</span>
+                    <CopyButton text={activeTask.problem_statement} />
+                  </div>
+                  <pre className="code-block" style={{ maxHeight: "200px" }}>
+                    {activeTask.problem_statement || "(none)"}
+                  </pre>
+                </div>
+                {activeTask.final_answer && (
+                  <div className="glass-subcard">
+                    <div className="row-between">
+                      <span className="field-label" style={{ marginBottom: 0 }}>Final Answer</span>
+                      <CopyButton text={activeTask.final_answer} />
+                    </div>
+                    <pre className="code-block" style={{ maxHeight: "200px" }}>
+                      {activeTask.final_answer}
+                    </pre>
+                  </div>
+                )}
+                {activeTask.verification?.output && (
+                  <div className="glass-subcard">
+                    <div className="row-between">
+                      <span
+                        className="field-label"
+                        style={{
+                          marginBottom: 0,
+                          color: activeTask.verification.passed ? "var(--emerald)" : "var(--rose)",
+                        }}
+                      >
+                        Verification Test Output (exit_code={activeTask.verification.exit_code ?? "n/a"})
+                      </span>
+                      <CopyButton text={activeTask.verification.output} />
+                    </div>
+                    <pre className="code-block" style={{ maxHeight: "220px" }}>
+                      {activeTask.verification.output}
+                    </pre>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       <div className="obs-layout">
         <div className="glass-card">
-          <strong style={{ display: "block", marginBottom: "0.7rem" }}>
-            Execution Steps ({steps.length})
-          </strong>
+          <div className="row-between" style={{ marginBottom: "0.55rem" }}>
+            <strong>Steps ({filteredSteps.length})</strong>
+            <div className="row-gap">
+              {(
+                [
+                  ["all", "All"],
+                  ["errors", "Errors"],
+                  ["mutating", "Edits/Shell"],
+                ] as Array<[StepFilter, string]>
+              ).map(([fk, flabel]) => (
+                <button
+                  key={fk}
+                  type="button"
+                  className={`pill-btn ${stepFilter === fk ? "active" : ""}`}
+                  style={{ fontSize: "0.7rem", padding: "0.2rem 0.5rem" }}
+                  onClick={() => setStepFilter(fk)}
+                >
+                  {flabel}
+                </button>
+              ))}
+            </div>
+          </div>
           {steps.length === 0 ? (
             <div style={{ fontSize: "0.84rem", color: "var(--text-muted)" }}>
               Waiting for step_0001.json...
             </div>
+          ) : filteredSteps.length === 0 ? (
+            <div style={{ fontSize: "0.84rem", color: "var(--text-muted)" }}>
+              No steps match this filter.
+            </div>
           ) : (
             <div className="task-list-scroll">
-              {steps.map((s) => {
+              {filteredSteps.map((s) => {
                 const primaryTool = s.tool_executions[0]?.tool_name;
                 const isSel = currentStep?.step_index === s.step_index;
                 return (
                   <div
                     key={s.step_index}
                     className={`task-row ${isSel ? "selected" : ""}`}
-                    onClick={() => setSelectedStepIdx(s.step_index)}
+                    onClick={() => {
+                      setAutoFollow(false);
+                      setSelectedStepIdx(s.step_index);
+                    }}
                   >
                     <div>
                       <div className="row-gap">
@@ -223,9 +387,31 @@ export const ObservabilityView: React.FC<ObservabilityViewProps> = ({
             <>
               <div className="row-between" style={{ marginBottom: "0.8rem" }}>
                 <div className="row-gap">
+                  <button
+                    type="button"
+                    className="pill-btn"
+                    disabled={currentStepPos <= 0}
+                    onClick={() => {
+                      setAutoFollow(false);
+                      setSelectedStepIdx(filteredSteps[currentStepPos - 1].step_index);
+                    }}
+                  >
+                    &larr; Prev
+                  </button>
                   <strong className="mono">
                     Step {currentStep.step_index} ({currentStep.action_kind})
                   </strong>
+                  <button
+                    type="button"
+                    className="pill-btn"
+                    disabled={currentStepPos < 0 || currentStepPos >= filteredSteps.length - 1}
+                    onClick={() => {
+                      setAutoFollow(false);
+                      setSelectedStepIdx(filteredSteps[currentStepPos + 1].step_index);
+                    }}
+                  >
+                    Next &rarr;
+                  </button>
                   <StatusBadge status={currentStep.status} />
                 </div>
                 <div className="row-gap">
@@ -297,7 +483,10 @@ export const ObservabilityView: React.FC<ObservabilityViewProps> = ({
                           </div>
                         )}
                         <div style={{ marginTop: "0.6rem" }}>
-                          <span className="field-label">Arguments</span>
+                          <div className="row-between">
+                            <span className="field-label" style={{ marginBottom: 0 }}>Arguments</span>
+                            <CopyButton text={JSON.stringify(tx.arguments, null, 2)} />
+                          </div>
                           <pre className="code-block">{JSON.stringify(tx.arguments, null, 2)}</pre>
                         </div>
                         {tx.error && (
@@ -309,7 +498,10 @@ export const ObservabilityView: React.FC<ObservabilityViewProps> = ({
                           </div>
                         )}
                         <div style={{ marginTop: "0.6rem" }}>
-                          <span className="field-label">Tool Output</span>
+                          <div className="row-between">
+                            <span className="field-label" style={{ marginBottom: 0 }}>Tool Output</span>
+                            <CopyButton text={tx.output || ""} />
+                          </div>
                           <pre className="code-block">{tx.output || "(empty)"}</pre>
                         </div>
                       </div>
@@ -320,28 +512,60 @@ export const ObservabilityView: React.FC<ObservabilityViewProps> = ({
 
               {tab === "prompt" && (
                 <div style={{ display: "flex", flexDirection: "column", gap: "0.7rem" }}>
-                  {currentStep.prompt.messages.map((msg, i) => (
-                    <div key={i} className="glass-subcard">
-                      <div className="row-between">
-                        <span className="badge badge-run">{String(msg.role ?? "unknown")}</span>
-                        {typeof msg.name === "string" && (
-                          <span className="mono" style={{ fontSize: "0.76rem", color: "var(--text-muted)" }}>
-                            tool: {msg.name}
-                          </span>
+                  {currentStep.prompt.messages.map((msg, i) => {
+                    const text =
+                      typeof msg.content === "string" && msg.content
+                        ? msg.content
+                        : JSON.stringify(msg, null, 2);
+                    const isLong = text.length > 600 && i < 2;
+                    const isOpen = expandedMsgs[i] ?? !isLong;
+                    return (
+                      <div key={i} className="glass-subcard">
+                        <div className="row-between">
+                          <div className="row-gap">
+                            <span className="badge badge-run">{String(msg.role ?? "unknown")}</span>
+                            {typeof msg.name === "string" && (
+                              <span className="mono" style={{ fontSize: "0.76rem", color: "var(--text-muted)" }}>
+                                tool: {msg.name}
+                              </span>
+                            )}
+                            <span className="mono" style={{ fontSize: "0.72rem", color: "var(--text-muted)" }}>
+                              {text.length.toLocaleString()} chars
+                            </span>
+                          </div>
+                          <div className="row-gap">
+                            {isLong && (
+                              <button
+                                type="button"
+                                className="pill-btn"
+                                onClick={() =>
+                                  setExpandedMsgs((prev) => ({ ...prev, [i]: !isOpen }))
+                                }
+                              >
+                                {isOpen ? "Collapse" : "Expand"}
+                              </button>
+                            )}
+                            <CopyButton text={text} />
+                          </div>
+                        </div>
+                        {isOpen ? (
+                          <pre className="code-block">{text}</pre>
+                        ) : (
+                          <pre className="code-block" style={{ maxHeight: "90px", opacity: 0.75 }}>
+                            {text.slice(0, 220)}…
+                          </pre>
                         )}
                       </div>
-                      <pre className="code-block">
-                        {typeof msg.content === "string" && msg.content
-                          ? msg.content
-                          : JSON.stringify(msg, null, 2)}
-                      </pre>
-                    </div>
-                  ))}
+                    );
+                  })}
                   {currentStep.prompt.tools && (
                     <div className="glass-subcard">
-                      <span className="field-label">
-                        Attached Tool Schemas ({currentStep.prompt.tools.length})
-                      </span>
+                      <div className="row-between">
+                        <span className="field-label" style={{ marginBottom: 0 }}>
+                          Attached Tool Schemas ({currentStep.prompt.tools.length})
+                        </span>
+                        <CopyButton text={JSON.stringify(currentStep.prompt.tools, null, 2)} />
+                      </div>
                       <pre className="code-block">
                         {JSON.stringify(currentStep.prompt.tools, null, 2)}
                       </pre>
@@ -374,7 +598,12 @@ export const ObservabilityView: React.FC<ObservabilityViewProps> = ({
                     </div>
                   </div>
                   <div className="glass-subcard">
-                    <span className="field-label">Working Memory Block (Tier 1 + Tier 3 Sent to Prompt)</span>
+                    <div className="row-between">
+                      <span className="field-label" style={{ marginBottom: 0 }}>
+                        Working Memory Block (Tier 1 + Tier 3 Sent to Prompt)
+                      </span>
+                      <CopyButton text={currentStep.memory_before.working_memory_text || ""} />
+                    </div>
                     <pre className="code-block">
                       {currentStep.memory_before.working_memory_text || "(empty)"}
                     </pre>
@@ -403,12 +632,18 @@ export const ObservabilityView: React.FC<ObservabilityViewProps> = ({
                   </div>
                   {currentStep.llm_response.reasoning_content && (
                     <div className="glass-subcard">
-                      <span className="field-label">Reasoning / Thinking Content</span>
+                      <div className="row-between">
+                        <span className="field-label" style={{ marginBottom: 0 }}>Reasoning / Thinking Content</span>
+                        <CopyButton text={currentStep.llm_response.reasoning_content} />
+                      </div>
                       <pre className="code-block">{currentStep.llm_response.reasoning_content}</pre>
                     </div>
                   )}
                   <div className="glass-subcard">
-                    <span className="field-label">Visible Assistant Content</span>
+                    <div className="row-between">
+                      <span className="field-label" style={{ marginBottom: 0 }}>Visible Assistant Content</span>
+                      <CopyButton text={currentStep.llm_response.content || ""} />
+                    </div>
                     <pre className="code-block">
                       {currentStep.llm_response.content || "(empty — native tool_calls emitted)"}
                     </pre>
@@ -426,9 +661,12 @@ export const ObservabilityView: React.FC<ObservabilityViewProps> = ({
 
               {tab === "raw" && (
                 <div>
-                  <span className="field-label">
-                    Persisted JSON (step_{String(currentStep.step_index).padStart(4, "0")}.json)
-                  </span>
+                  <div className="row-between">
+                    <span className="field-label" style={{ marginBottom: 0 }}>
+                      Persisted JSON (step_{String(currentStep.step_index).padStart(4, "0")}.json)
+                    </span>
+                    <CopyButton text={JSON.stringify(currentStep, null, 2)} label="Copy JSON" />
+                  </div>
                   <pre className="code-block">{JSON.stringify(currentStep, null, 2)}</pre>
                 </div>
               )}
@@ -436,6 +674,21 @@ export const ObservabilityView: React.FC<ObservabilityViewProps> = ({
           )}
         </div>
       </div>
+
+      {activeTask && (
+        <PatchDiffViewer
+          patch={activeTask.generated_patch}
+          taskStatus={activeTask.status}
+          taskLabel={`${activeTask.task_key} · ${activeTask.instance_id}`}
+          failureReason={activeTask.failure_reason}
+          downloadUrl={
+            activeTask.generated_patch.trim()
+              ? apiClient.getPatchDownloadUrl(activeJob.job_id, activeTask.task_folder)
+              : undefined
+          }
+          defaultExpanded={true}
+        />
+      )}
     </div>
   );
 };

@@ -6,6 +6,7 @@ import type {
   LLMStatusResponse,
   RemoteControlResult,
   StepTraceEvent,
+  WorkspaceValidationResponse,
 } from "../types/api";
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -33,6 +34,10 @@ export const apiClient = {
     return requestJson(`/api/tasks${suffix}`);
   },
 
+  validateWorkspace(path: string): Promise<WorkspaceValidationResponse> {
+    return requestJson(`/api/tasks/validate-workspace?path=${encodeURIComponent(path)}`);
+  },
+
   createJob(payload: CreateJobPayload): Promise<JobManifest> {
     return requestJson("/api/jobs", {
       method: "POST",
@@ -46,6 +51,29 @@ export const apiClient = {
 
   getJob(jobId: string): Promise<JobManifest> {
     return requestJson(`/api/jobs/${encodeURIComponent(jobId)}`);
+  },
+
+  stopJob(jobId: string): Promise<JobManifest> {
+    return requestJson(`/api/jobs/${encodeURIComponent(jobId)}/stop`, {
+      method: "POST",
+    });
+  },
+
+  rerunJob(jobId: string, failedOnly = false): Promise<JobManifest> {
+    return requestJson(`/api/jobs/${encodeURIComponent(jobId)}/rerun`, {
+      method: "POST",
+      body: JSON.stringify({ failed_only: failedOnly }),
+    });
+  },
+
+  getPatchDownloadUrl(jobId: string, taskFolder: string): string {
+    return `/api/jobs/${encodeURIComponent(jobId)}/tasks/${encodeURIComponent(taskFolder)}/patch`;
+  },
+
+  deleteJob(jobId: string): Promise<{ ok: boolean; job_id: string }> {
+    return requestJson(`/api/jobs/${encodeURIComponent(jobId)}`, {
+      method: "DELETE",
+    });
   },
 
   listTaskSteps(

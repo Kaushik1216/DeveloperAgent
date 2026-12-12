@@ -24,8 +24,23 @@ export interface CreateJobPayload {
   tasks: TaskSelectionItem[];
   max_steps: number;
   mode: "native" | "text_react";
+  max_context_tokens?: number | null;
+  max_output_tokens?: number | null;
+  temperature?: number | null;
+  enable_thinking?: boolean | null;
+  shell_timeout_s?: number;
+  extra_system_instructions?: string;
   use_tunnel: boolean;
   verify_tests: boolean;
+}
+
+export interface WorkspaceValidationResponse {
+  exists: boolean;
+  is_dir: boolean;
+  is_git_repo: boolean;
+  git_branch: string;
+  resolved_path: string;
+  message: string;
 }
 
 export interface TaskRunRecord {
@@ -34,6 +49,7 @@ export interface TaskRunRecord {
   instance_id: string;
   repo: string;
   problem_statement: string;
+  workspace_path?: string | null;
   status: "PENDING" | "RUNNING" | "COMPLETED" | "FAILED";
   agent_status: string;
   steps_count: number;
@@ -62,12 +78,18 @@ export interface TaskRunRecord {
 export interface JobManifest {
   job_id: string;
   name: string;
-  status: "QUEUED" | "RUNNING" | "COMPLETED" | "PARTIAL_FAILED" | "FAILED";
+  status: "QUEUED" | "RUNNING" | "COMPLETED" | "PARTIAL_FAILED" | "FAILED" | "CANCELLED";
   created_at: string;
   started_at: string | null;
   finished_at: string | null;
   max_steps: number;
   mode: string;
+  max_context_tokens?: number | null;
+  max_output_tokens?: number | null;
+  temperature?: number | null;
+  enable_thinking?: boolean | null;
+  shell_timeout_s?: number;
+  extra_system_instructions?: string;
   use_tunnel: boolean;
   verify_tests: boolean;
   tasks: TaskRunRecord[];

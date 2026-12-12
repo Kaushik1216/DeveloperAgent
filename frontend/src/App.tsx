@@ -87,7 +87,8 @@ export const App: React.FC = () => {
           <TaskLauncherView
             tasks={tasks}
             repos={repos}
-            llmMode={llmStatus?.llm_mode ?? "remote_vllm"}
+            llmStatus={llmStatus}
+            onOpenLLMConfig={() => setActiveView("llm")}
             onJobCreated={(job) => {
               setJobs((prev) => [job, ...prev]);
               setSelectedJobId(job.job_id);
@@ -104,6 +105,23 @@ export const App: React.FC = () => {
             selectedDetailJobId={detailJobId}
             onSelectDetailJob={setDetailJobId}
             onRefresh={refreshJobs}
+            onJobCreated={(job) => {
+              setJobs((prev) => [job, ...prev]);
+              setSelectedJobId(job.job_id);
+              setSelectedTaskFolder(job.tasks[0]?.task_folder ?? "");
+              setActiveView("observability");
+            }}
+            onJobUpdated={(updated) => {
+              setJobs((prev) => prev.map((j) => (j.job_id === updated.job_id ? updated : j)));
+            }}
+            onJobDeleted={(deletedId) => {
+              setJobs((prev) => prev.filter((j) => j.job_id !== deletedId));
+              if (detailJobId === deletedId) setDetailJobId(null);
+              if (selectedJobId === deletedId) {
+                setSelectedJobId("");
+                setSelectedTaskFolder("");
+              }
+            }}
             onInspectTask={(jobId, taskFolder) => {
               setSelectedJobId(jobId);
               setSelectedTaskFolder(taskFolder);

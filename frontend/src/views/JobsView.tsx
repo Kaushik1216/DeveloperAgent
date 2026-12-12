@@ -1,4 +1,7 @@
-import React from "react";
+import React, { useMemo, useState } from "react";
+import { apiClient } from "../api/client";
+import { CopyButton } from "../components/CopyButton";
+import { PatchDiffViewer } from "../components/PatchDiffViewer";
 import { StatusBadge } from "../components/StatusBadge";
 import type { JobManifest } from "../types/api";
 
@@ -8,7 +11,32 @@ interface JobsViewProps {
   selectedDetailJobId: string | null;
   onSelectDetailJob: (jobId: string | null) => void;
   onRefresh: () => void;
+  onJobCreated: (job: JobManifest) => void;
+  onJobUpdated: (job: JobManifest) => void;
+  onJobDeleted: (jobId: string) => void;
   onInspectTask: (jobId: string, taskFolder: string) => void;
+}
+
+type StatusFilter = "ALL" | "ACTIVE" | "COMPLETED" | "FAILED" | "CANCELLED";
+
+function formatTokenCap(val: number | null | undefined, envFallback?: number): string {
+  const n = val ?? envFallback;
+  if (!n) return "env";
+  const label = n >= 1024 && n % 1024 === 0 ? `${n / 1024}K` : String(n);
+  return val == null ? `env(${label})` : label;
+}
+
+function formatDuration(startIso: string | null, endIso: string | null): string | null {
+  if (!startIso) return null;
+  const startMs = Date.parse(startIso);
+  if (Number.isNaN(startMs)) return null;
+  const endMs = endIso ? Date.parse(endIso) : Date.now();
+  if (Number.isNaN(endMs) || endMs < startMs) return null;
+  const sec = Math.round((endMs - startMs) / 1000);
+  if (sec < 60) return `${sec}s`;
+  const mins = Math.floor(sec / 60);
+  const rem = sec % 60;
+  return `${mins}m ${rem}s`;
 }
 
 function summarizeJob(job: JobManifest) {
@@ -37,14 +65,141 @@ export const JobsView: React.FC<JobsViewProps> = ({
   selectedDetailJobId,
   onSelectDetailJob,
   onRefresh,
+  onJobCreated,
+  onJobUpdated,
+  onJobDeleted,
   onInspectTask,
 }) => {
+  const [search, setSearch] = useState("");
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>("ALL");
+  const [stoppingJobId, setStoppingJobId] = useState<string | null>(null);
+  const [rerunningJobId, setRerunningJobId] = useState<string | null>(null);
+  const [deletingJobId, setDeletingJobId] = useState<string | null>(null);
+  const [confirmDeleteJob, setConfirmDeleteJob] = useState<JobManifest | null>(null);
+  const [expandedTaskOutputs, setExpandedTaskOutputs] = useState<Record<string, boolean>>({});
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  const filteredJobs = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return jobs.filter((job) => {
+      if (statusFilter === "ACTIVE" && job.status !== "RUNNING" && job.status !== "QUEUED") {
+        return false;
+      }
+      if (statusFilter === "COMPLETED" && job.status !== "COMPLETED") return false;
+      if (
+        statusFilter === "FAILED" &&
+        job.status !== "FAILED" &&
+        job.status !== "PARTIAL_FAILED"
+      ) {
+        return false;
+      }
+      if (statusFilter === "CANCELLED" && job.status !== "CANCELLED") return false;
+      if (!q) return true;
+      const haystack = [
+        job.job_id,
+        job.name,
+        ...job.tasks.flatMap((t) => [t.task_key, t.instance_id, t.repo]),
+      ]
+        .join(" ")
+        .toLowerCase();
+      return haystack.includes(q);
+    });
+  }, [jobs, search, statusFilter]);
+
+  const handleStopJob = async (jobId: string) => {
+    setStoppingJobId(jobId);
+    setActionError(null);
+    try {
+      const updated = await apiClient.stopJob(jobId);
+      onJobUpdated(updated);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setStoppingJobId(null);
+    }
+  };
+
+  const handleRerunJob = async (jobId: string, failedOnly: boolean) => {
+    setRerunningJobId(jobId);
+    setActionError(null);
+    try {
+      const created = await apiClient.rerunJob(jobId, failedOnly);
+      onJobCreated(created);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRerunningJobId(null);
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!confirmDeleteJob) return;
+    const jobId = confirmDeleteJob.job_id;
+    setDeletingJobId(jobId);
+    setActionError(null);
+    try {
+      await apiClient.deleteJob(jobId);
+      setConfirmDeleteJob(null);
+      onJobDeleted(jobId);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+      setConfirmDeleteJob(null);
+    } finally {
+      setDeletingJobId(null);
+    }
+  };
+
+  const confirmModal = confirmDeleteJob ? (
+    <div
+      className="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="confirm-delete-title"
+      onClick={() => {
+        if (!deletingJobId) setConfirmDeleteJob(null);
+      }}
+    >
+      <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+        <h3 id="confirm-delete-title" style={{ margin: "0 0 0.5rem", fontSize: "1.08rem" }}>
+          Delete Job &amp; Local Data?
+        </h3>
+        <p style={{ margin: "0 0 0.65rem", fontSize: "0.86rem", color: "var(--text-muted)", lineHeight: 1.45 }}>
+          This will permanently delete <strong>{confirmDeleteJob.name}</strong> and all trace files inside{" "}
+          <code className="mono">jobs/{confirmDeleteJob.job_id}/</code> from disk.
+        </p>
+        <div className="row-gap" style={{ justifyContent: "flex-end", marginTop: "1rem" }}>
+          <button
+            type="button"
+            className="btn"
+            disabled={Boolean(deletingJobId)}
+            onClick={() => setConfirmDeleteJob(null)}
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            className="btn btn-danger"
+            disabled={Boolean(deletingJobId)}
+            onClick={() => void handleConfirmDelete()}
+          >
+            {deletingJobId ? "Deleting…" : "OK"}
+          </button>
+        </div>
+      </div>
+    </div>
+  ) : null;
+
   const detailJob = selectedDetailJobId
     ? jobs.find((j) => j.job_id === selectedDetailJobId) ?? null
     : null;
 
   if (detailJob) {
     const stats = summarizeJob(detailJob);
+    const total = detailJob.tasks.length;
+    const doneCount = stats.completed + stats.failed;
+    const progressPct = total > 0 ? Math.round((doneCount / total) * 100) : 0;
+    const duration = formatDuration(detailJob.started_at, detailJob.finished_at);
+
     return (
       <div>
         <div className="page-header">
@@ -66,15 +221,66 @@ export const JobsView: React.FC<JobsViewProps> = ({
               <StatusBadge status={detailJob.status} />
             </div>
             <p className="page-subtitle" style={{ marginTop: "0.3rem" }}>
-              mode={detailJob.mode} &middot; max_steps={detailJob.max_steps} &middot; verify_tests=
-              {detailJob.verify_tests ? "on" : "off"} &middot;{" "}
+              mode={detailJob.mode} &middot; max_steps={detailJob.max_steps} &middot; max_ctx=
+              {formatTokenCap(detailJob.max_context_tokens)} &middot; max_out=
+              {formatTokenCap(detailJob.max_output_tokens)} &middot; verify_tests=
+              {detailJob.verify_tests ? "on" : "off"}
+              {duration ? ` · duration=${duration}` : ""} &middot;{" "}
               {new Date(detailJob.created_at).toLocaleString()}
             </p>
           </div>
-          <button type="button" className="btn" onClick={onRefresh}>
-            Refresh Job
-          </button>
+          <div className="row-gap">
+            <button type="button" className="btn" onClick={onRefresh}>
+              Refresh
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={rerunningJobId === detailJob.job_id}
+              onClick={() => void handleRerunJob(detailJob.job_id, false)}
+            >
+              {rerunningJobId === detailJob.job_id ? "Launching…" : "Rerun All"}
+            </button>
+            {stats.failed > 0 && (
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={rerunningJobId === detailJob.job_id}
+                onClick={() => void handleRerunJob(detailJob.job_id, true)}
+              >
+                Retry {stats.failed} Failed
+              </button>
+            )}
+            {(detailJob.status === "RUNNING" || detailJob.status === "QUEUED") && (
+              <button
+                type="button"
+                className="btn btn-danger"
+                disabled={stoppingJobId === detailJob.job_id}
+                onClick={() => void handleStopJob(detailJob.job_id)}
+              >
+                {stoppingJobId === detailJob.job_id ? "Stopping…" : "Stop Job"}
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-danger"
+              disabled={
+                deletingJobId === detailJob.job_id ||
+                detailJob.status === "RUNNING" ||
+                detailJob.status === "QUEUED"
+              }
+              onClick={() => setConfirmDeleteJob(detailJob)}
+            >
+              {deletingJobId === detailJob.job_id ? "Deleting…" : "Delete Job"}
+            </button>
+          </div>
         </div>
+
+        {actionError && (
+          <div className="alert-banner" style={{ borderColor: "rgba(251,113,133,0.45)", color: "#fda4af" }}>
+            {actionError}
+          </div>
+        )}
 
         <div className="glass-card" style={{ marginBottom: "1rem" }}>
           <div className="row-between">
@@ -102,7 +308,7 @@ export const JobsView: React.FC<JobsViewProps> = ({
               )}
               <span className="nav-pill">{stats.totalSteps} total steps</span>
               {stats.totalTokens > 0 && (
-                <span className="nav-pill">{stats.totalTokens} total tok</span>
+                <span className="nav-pill">{stats.totalTokens.toLocaleString()} total tok</span>
               )}
             </div>
             <span className="mono" style={{ fontSize: "0.75rem", color: "var(--text-muted)" }}>
@@ -113,58 +319,142 @@ export const JobsView: React.FC<JobsViewProps> = ({
                   : "Queued"}
             </span>
           </div>
+          {total > 1 && (
+            <div className="progress-track" style={{ marginTop: "0.65rem" }} title={`${progressPct}% tasks finished`}>
+              <div
+                className={`progress-fill ${stats.failed === 0 && doneCount === total ? "ready" : ""}`}
+                style={{ width: `${progressPct}%` }}
+              />
+            </div>
+          )}
         </div>
 
         <div style={{ display: "flex", flexDirection: "column", gap: "0.7rem" }}>
-          {detailJob.tasks.map((task) => (
-            <div key={task.task_folder} className="glass-card row-between">
-              <div style={{ minWidth: 0, flex: 1, paddingRight: "1rem" }}>
-                <div className="row-gap" style={{ flexWrap: "wrap" }}>
-                  <span className="mono" style={{ color: "var(--accent)", fontWeight: 700 }}>
-                    {task.task_key}
-                  </span>
-                  <span className="mono" style={{ fontSize: "0.84rem", fontWeight: 600 }}>
-                    {task.instance_id}
-                  </span>
-                  {task.repo && (
-                    <span className="nav-pill mono" style={{ fontSize: "0.72rem" }}>
-                      {task.repo}
-                    </span>
-                  )}
-                  <StatusBadge status={task.status} />
-                  <span className="nav-pill">{task.steps_count} steps</span>
-                  {task.token_totals?.total_tokens ? (
-                    <span className="nav-pill">{task.token_totals.total_tokens} tok</span>
-                  ) : null}
-                  {task.verification ? (
-                    <span
-                      className="nav-pill"
-                      style={{ color: task.verification.passed ? "var(--emerald)" : "var(--rose)" }}
+          {detailJob.tasks.map((task) => {
+            const taskDur = formatDuration(task.started_at, task.finished_at);
+            const showOut = Boolean(expandedTaskOutputs[task.task_folder]);
+            const hasExtraDetails = Boolean(task.final_answer || task.verification?.output);
+            return (
+              <div key={task.task_folder} className="glass-card">
+                <div className="row-between">
+                  <div style={{ minWidth: 0, flex: 1, paddingRight: "1rem" }}>
+                    <div className="row-gap" style={{ flexWrap: "wrap" }}>
+                      <span className="mono" style={{ color: "var(--accent)", fontWeight: 700 }}>
+                        {task.task_key}
+                      </span>
+                      <span className="mono" style={{ fontSize: "0.84rem", fontWeight: 600 }}>
+                        {task.instance_id}
+                      </span>
+                      {task.repo && (
+                        <span className="nav-pill mono" style={{ fontSize: "0.72rem" }}>
+                          {task.repo}
+                        </span>
+                      )}
+                      <StatusBadge status={task.status} />
+                      <span className="nav-pill">{task.steps_count} steps</span>
+                      {taskDur && <span className="nav-pill">{taskDur}</span>}
+                      {task.token_totals?.total_tokens ? (
+                        <span className="nav-pill">{task.token_totals.total_tokens.toLocaleString()} tok</span>
+                      ) : null}
+                      {task.verification ? (
+                        <span
+                          className="nav-pill"
+                          style={{ color: task.verification.passed ? "var(--emerald)" : "var(--rose)" }}
+                        >
+                          tests: {task.verification.passed ? "passed" : "failed"}
+                        </span>
+                      ) : null}
+                    </div>
+                    <div className="mono" style={{ fontSize: "0.75rem", color: "var(--text-muted)", marginTop: "0.28rem" }}>
+                      folder: jobs/{detailJob.job_id}/{task.task_folder}/
+                    </div>
+                    {task.failure_reason && (
+                      <div style={{ fontSize: "0.78rem", color: "var(--rose)", marginTop: "0.3rem", wordBreak: "break-word" }}>
+                        {task.failure_reason}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="row-gap">
+                    {hasExtraDetails && (
+                      <button
+                        type="button"
+                        className="pill-btn"
+                        onClick={() =>
+                          setExpandedTaskOutputs((prev) => ({
+                            ...prev,
+                            [task.task_folder]: !prev[task.task_folder],
+                          }))
+                        }
+                      >
+                        {showOut ? "Hide Answer & Tests" : "Answer & Tests"}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={() => onInspectTask(detailJob.job_id, task.task_folder)}
                     >
-                      tests: {task.verification.passed ? "passed" : "failed"}
-                    </span>
-                  ) : null}
+                      Inspect Steps &rarr;
+                    </button>
+                  </div>
                 </div>
-                <div className="mono" style={{ fontSize: "0.75rem", color: "var(--text-muted)", marginTop: "0.28rem" }}>
-                  folder: jobs/{detailJob.job_id}/{task.task_folder}/
-                </div>
-                {task.failure_reason && (
-                  <div style={{ fontSize: "0.78rem", color: "var(--rose)", marginTop: "0.3rem", wordBreak: "break-word" }}>
-                    {task.failure_reason}
+
+                {showOut && (
+                  <div style={{ marginTop: "0.75rem", display: "flex", flexDirection: "column", gap: "0.6rem" }}>
+                    {task.final_answer && (
+                      <div className="glass-subcard">
+                        <div className="row-between" style={{ marginBottom: "0.3rem" }}>
+                          <span className="field-label" style={{ marginBottom: 0 }}>Agent Final Answer</span>
+                          <CopyButton text={task.final_answer} />
+                        </div>
+                        <pre className="code-block" style={{ maxHeight: "240px" }}>
+                          {task.final_answer}
+                        </pre>
+                      </div>
+                    )}
+                    {task.verification?.output && (
+                      <div className="glass-subcard">
+                        <div className="row-between" style={{ marginBottom: "0.3rem" }}>
+                          <span
+                            className="field-label"
+                            style={{
+                              marginBottom: 0,
+                              color: task.verification.passed ? "var(--emerald)" : "var(--rose)",
+                            }}
+                          >
+                            Pytest Verification Output (exit_code={task.verification.exit_code ?? "n/a"})
+                          </span>
+                          <CopyButton text={task.verification.output} />
+                        </div>
+                        <pre className="code-block" style={{ maxHeight: "260px" }}>
+                          {task.verification.output}
+                        </pre>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
-
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={() => onInspectTask(detailJob.job_id, task.task_folder)}
-              >
-                Inspect Steps &rarr;
-              </button>
-            </div>
-          ))}
+            );
+          })}
         </div>
+
+        {detailJob.tasks.map((task, idx) => (
+          <PatchDiffViewer
+            key={`diff-${task.task_folder}`}
+            patch={task.generated_patch}
+            taskStatus={task.status}
+            taskLabel={`${task.task_key} · ${task.instance_id}`}
+            failureReason={task.failure_reason}
+            downloadUrl={
+              task.generated_patch.trim()
+                ? apiClient.getPatchDownloadUrl(detailJob.job_id, task.task_folder)
+                : undefined
+            }
+            defaultExpanded={idx === 0 || detailJob.tasks.length === 1}
+          />
+        ))}
+        {confirmModal}
       </div>
     );
   }
@@ -184,16 +474,56 @@ export const JobsView: React.FC<JobsViewProps> = ({
         </button>
       </div>
 
+      {actionError && (
+        <div className="alert-banner" style={{ borderColor: "rgba(251,113,133,0.45)", color: "#fda4af" }}>
+          {actionError}
+        </div>
+      )}
+
+      {jobs.length > 0 && (
+        <div className="glass-card" style={{ marginBottom: "1rem" }}>
+          <div className="row-between">
+            <div style={{ flex: "1 1 260px" }}>
+              <input
+                className="input-glass"
+                placeholder="Search jobs by name, job_id, task, or repo..."
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+              />
+            </div>
+            <div className="row-gap">
+              {(["ALL", "ACTIVE", "COMPLETED", "FAILED", "CANCELLED"] as StatusFilter[]).map((st) => (
+                <button
+                  key={st}
+                  type="button"
+                  className={`pill-btn ${statusFilter === st ? "active" : ""}`}
+                  onClick={() => setStatusFilter(st)}
+                >
+                  {st}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
       {jobs.length === 0 ? (
         <div className="glass-card">
           <div style={{ color: "var(--text-muted)" }}>
             No jobs found on disk yet. Select tasks in <strong>Tasks &amp; Job Builder</strong> to launch one.
           </div>
         </div>
+      ) : filteredJobs.length === 0 ? (
+        <div className="glass-card">
+          <div style={{ color: "var(--text-muted)" }}>
+            No jobs match the current search or status filter.
+          </div>
+        </div>
       ) : (
         <div style={{ display: "flex", flexDirection: "column", gap: "0.85rem" }}>
-          {jobs.map((job) => {
+          {filteredJobs.map((job) => {
             const stats = summarizeJob(job);
+            const dur = formatDuration(job.started_at, job.finished_at);
             return (
               <div key={job.job_id} className="glass-card row-between">
                 <div style={{ minWidth: 0, flex: 1, paddingRight: "1rem" }}>
@@ -217,28 +547,71 @@ export const JobsView: React.FC<JobsViewProps> = ({
                       </span>
                     )}
                     <span className="nav-pill">{stats.totalSteps} steps</span>
+                    {dur && <span className="nav-pill">{dur}</span>}
                     {stats.totalTokens > 0 && (
-                      <span className="nav-pill">{stats.totalTokens} tok</span>
+                      <span className="nav-pill">{stats.totalTokens.toLocaleString()} tok</span>
                     )}
                   </div>
                   <div className="mono" style={{ fontSize: "0.76rem", color: "var(--text-muted)", marginTop: "0.3rem" }}>
-                    jobs/{job.job_id}/ &middot; mode={job.mode} &middot; max_steps={job.max_steps} &middot;{" "}
+                    jobs/{job.job_id}/ &middot; mode={job.mode} &middot; max_steps={job.max_steps} &middot; max_ctx=
+                    {formatTokenCap(job.max_context_tokens)} &middot; max_out=
+                    {formatTokenCap(job.max_output_tokens)} &middot;{" "}
                     {new Date(job.created_at).toLocaleString()}
                   </div>
                 </div>
 
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  onClick={() => onSelectDetailJob(job.job_id)}
-                >
-                  See Job &rarr;
-                </button>
+                <div className="row-gap">
+                  {(job.status === "RUNNING" || job.status === "QUEUED") && (
+                    <button
+                      type="button"
+                      className="btn btn-danger"
+                      disabled={stoppingJobId === job.job_id}
+                      title="Stop running or queued job"
+                      onClick={() => void handleStopJob(job.job_id)}
+                    >
+                      {stoppingJobId === job.job_id ? "Stopping…" : "Stop"}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={rerunningJobId === job.job_id}
+                    title="Clone and rerun this job"
+                    onClick={() => void handleRerunJob(job.job_id, false)}
+                  >
+                    {rerunningJobId === job.job_id ? "Launching…" : "Rerun"}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-danger"
+                    disabled={
+                      deletingJobId === job.job_id ||
+                      job.status === "RUNNING" ||
+                      job.status === "QUEUED"
+                    }
+                    title={
+                      job.status === "RUNNING" || job.status === "QUEUED"
+                        ? "Stop the job before deleting"
+                        : "Delete job and all disk data"
+                    }
+                    onClick={() => setConfirmDeleteJob(job)}
+                  >
+                    {deletingJobId === job.job_id ? "Deleting…" : "Delete"}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => onSelectDetailJob(job.job_id)}
+                  >
+                    See Job &rarr;
+                  </button>
+                </div>
               </div>
             );
           })}
         </div>
       )}
+      {confirmModal}
     </div>
   );
 };
