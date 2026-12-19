@@ -115,6 +115,9 @@ class MemoryManager:
 
         window = max(0, min(self._effective_window, total))
         split_idx = total - window
+        # Keep multi-tool steps intact by advancing split_idx past any step straddling the boundary.
+        while 0 < split_idx < total and records[split_idx].step_index == records[split_idx - 1].step_index:
+            split_idx += 1
         older = list(records[:split_idx])
         recent = list(records[split_idx:])
 

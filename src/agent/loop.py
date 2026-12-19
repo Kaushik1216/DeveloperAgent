@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Protocol
@@ -45,6 +47,8 @@ class AgentConfig:
 
     max_steps: int = 30
     max_consecutive_parse_errors: int = 3
+    max_tool_calls_per_step: int = 8
+    parallel_read_tools: bool = True
     loop_guard: LoopGuardConfig = field(default_factory=LoopGuardConfig)
     memory: MemoryConfig = field(default_factory=MemoryConfig)
     prompt: PromptConfig = field(default_factory=PromptConfig)
@@ -191,7 +195,7 @@ class ReactAgent:
             state.token_totals.add_turn(response.usage, response.latency_ms, response.ttft_ms)
 
             parsed = self.parser.parse(response)
-            tool_traces = self._handle_parsed_action(
+            tool_traces, execution_mode, batch_duration_ms = self._handle_parsed_action(
                 state=state,
                 mem=mem,
                 parsed=parsed,
@@ -208,6 +212,8 @@ class ReactAgent:
                         step_index=state.step_index,
                         action_kind=parsed.kind.value if state.status != AgentStatus.STALLED else "stall",
                         status=state.status.value,
+                        execution_mode=execution_mode,
+                        batch_duration_ms=batch_duration_ms,
                         prompt=self._capture_prompt_trace(effective_built),
                         memory_before=mem_before,
                         memory_after=mem_after,
@@ -254,6 +260,11 @@ class ReactAgent:
                 return None, current, f"LLM call failed: {type(exc).__name__}: {exc}"
         return None, current, "LLM call failed after overflow recovery retries."
 
+    def _is_read_only_call(self, tool_name: str) -> bool:
+        """Return True when ``tool_name`` is registered as strictly read-only and non-mutating."""
+        tool = self.registry.get(tool_name)
+        return tool is not None and tool.spec.is_read_only and not tool.spec.is_mutating
+
     def _handle_parsed_action(
         self,
         *,
@@ -262,10 +273,10 @@ class ReactAgent:
         parsed: ParsedAction,
         response: LLMResponseLike,
         estimated_prompt_tokens: int,
-    ) -> list[ToolExecutionTrace]:
-        """Apply parsed final answer, parse-error feedback, or guarded tool execution to state.
+    ) -> tuple[list[ToolExecutionTrace], str, float]:
+        """Apply parsed final answer, parse-error feedback, or guarded multi-tool execution.
 
-        Exists to isolate state-transition branching from the outer ReAct loop.
+        Exists to isolate state-transition branching and parallel read batching from the outer loop.
         """
         usage = response.usage or {}
         prompt_tok = int(usage.get("prompt_tokens", 0) or 0)
@@ -289,7 +300,7 @@ class ReactAgent:
             self._emit_step(step)
             state.status = AgentStatus.COMPLETED
             state.final_answer = parsed.final_answer
-            return tool_traces
+            return tool_traces, "single", 0.0
 
         # Feed malformed-output diagnostics back to memory up to max_consecutive_parse_errors.
         if parsed.kind == ActionKind.PARSE_ERROR:
@@ -327,17 +338,22 @@ class ReactAgent:
                     f"Aborted after {state.consecutive_parse_errors} consecutive parse errors: "
                     f"{parsed.error_message}"
                 )
-            return tool_traces
+            return tool_traces, "single", 0.0
 
         # Reset parse-error counter as soon as the model emits valid tool call(s).
         state.consecutive_parse_errors = 0
-        for call in parsed.tool_calls:
+        limit = max(1, int(self.config.max_tool_calls_per_step))
+        allowed_calls = parsed.tool_calls[:limit]
+        overflow_calls = parsed.tool_calls[limit:]
+
+        # Check LoopDetector sequentially across the batch before dispatching any tool calls.
+        guarded_calls = []
+        for call in allowed_calls:
             guard = self.loop_detector.check_and_record(
                 state.action_history_hashes,
                 call.name,
                 call.arguments,
             )
-            # Abort immediately as STALLED if repeat/oscillation threshold was crossed.
             if guard.decision == LoopDecision.STALL:
                 step = StepRecord(
                     step_index=state.step_index,
@@ -372,24 +388,52 @@ class ReactAgent:
                 )
                 state.status = AgentStatus.STALLED
                 state.failure_reason = guard.message
-                return tool_traces
+                return tool_traces, "single", 0.0
+            guarded_calls.append((call, guard))
 
-            tool_result = self.registry.dispatch(call.name, call.arguments)
-            # Reset repeat-loop window after a successful file edit so post-edit verification reads stay fresh.
-            if tool_result.success and call.name in {"edit_file", "write_file"}:
-                state.action_history_hashes.clear()
+        # Execute multi-call read-only batches concurrently; keep mutating/mixed batches sequential.
+        can_parallel = (
+            self.config.parallel_read_tools
+            and len(guarded_calls) > 1
+            and all(self._is_read_only_call(c.name) for c, _ in guarded_calls)
+        )
+        if len(guarded_calls) <= 1:
+            execution_mode = "single"
+        elif can_parallel:
+            execution_mode = "parallel"
+        else:
+            execution_mode = "sequential"
+
+        t0 = time.perf_counter()
+        if can_parallel:
+            with ThreadPoolExecutor(max_workers=len(guarded_calls)) as pool:
+                futures = [pool.submit(self.registry.dispatch, c.name, c.arguments) for c, _ in guarded_calls]
+                results = [fut.result() for fut in futures]
+        else:
+            results = []
+            for call, _ in guarded_calls:
+                res = self.registry.dispatch(call.name, call.arguments)
+                # Reset repeat-loop window after a successful edit so post-edit reads stay fresh.
+                if res.success and call.name in {"edit_file", "write_file"}:
+                    state.action_history_hashes.clear()
+                results.append(res)
+
+        batch_duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+        # Record all executed calls in original order; attach assistant_content only to the first turn.
+        for idx, ((call, guard), tool_result) in enumerate(zip(guarded_calls, results)):
             obs_text = tool_result.to_observation_text()
             nudge_text: str | None = None
-            # Append loop-guard guidance onto the observation when repeats reach nudge threshold.
             if guard.decision == LoopDecision.NUDGE:
                 nudge_text = guard.message
                 obs_text = f"{obs_text}\n\n{nudge_text}"
 
+            turn_assistant_text = parsed.assistant_content if idx == 0 else ""
             mem.record_turn(
                 TurnRecord(
                     step_index=state.step_index,
-                    assistant_content=parsed.assistant_content,
-                    reasoning_content=response.reasoning_content,
+                    assistant_content=turn_assistant_text,
+                    reasoning_content=response.reasoning_content if idx == 0 else None,
                     tool_call_id=call.id,
                     tool_name=call.name,
                     tool_arguments=call.arguments,
@@ -401,8 +445,8 @@ class ReactAgent:
             step = StepRecord(
                 step_index=state.step_index,
                 action_kind=ActionKind.TOOL_CALLS.value,
-                assistant_content=parsed.assistant_content,
-                reasoning_content=response.reasoning_content,
+                assistant_content=turn_assistant_text,
+                reasoning_content=response.reasoning_content if idx == 0 else None,
                 tool_name=call.name,
                 tool_arguments=call.arguments,
                 tool_call_id=call.id,
@@ -431,7 +475,40 @@ class ReactAgent:
                     loop_nudge=nudge_text,
                 )
             )
-        return tool_traces
+
+        # Record explicit skipped-call observations for overflow calls so every tool_call_id stays matched.
+        for call in overflow_calls:
+            skip_msg = (
+                f"Skipped: exceeded max_tool_calls_per_step ({limit}). "
+                "Issue this tool call in the next step."
+            )
+            mem.record_turn(
+                TurnRecord(
+                    step_index=state.step_index,
+                    assistant_content="",
+                    tool_call_id=call.id,
+                    tool_name=call.name,
+                    tool_arguments=call.arguments,
+                    raw_observation=f"ERROR: {skip_msg}",
+                    tool_success=False,
+                    metadata={"skipped": True},
+                )
+            )
+            tool_traces.append(
+                ToolExecutionTrace(
+                    tool_name=call.name,
+                    tool_call_id=call.id,
+                    arguments=dict(call.arguments),
+                    success=False,
+                    output="",
+                    error=skip_msg,
+                    metadata={"skipped": True},
+                    duration_ms=0.0,
+                    loop_decision="skipped",
+                )
+            )
+
+        return tool_traces, execution_mode, batch_duration_ms
 
     @staticmethod
     def _capture_prompt_trace(built: BuiltPrompt) -> PromptTrace:

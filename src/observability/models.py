@@ -106,6 +106,8 @@ class StepTraceEvent:
     memory_after: MemoryTrace
     llm_response: LLMResponseTrace
     tool_executions: list[ToolExecutionTrace] = field(default_factory=list)
+    execution_mode: str = "single"
+    batch_duration_ms: float = 0.0
     parse_error: str | None = None
     token_totals: dict[str, Any] = field(default_factory=dict)
     timestamp_utc: str = field(
@@ -121,6 +123,8 @@ class StepTraceEvent:
             "timestamp_utc": self.timestamp_utc,
             "action_kind": self.action_kind,
             "status": self.status,
+            "execution_mode": self.execution_mode,
+            "batch_duration_ms": self.batch_duration_ms,
             "parse_error": self.parse_error,
             "token_totals": dict(self.token_totals),
             "prompt": self.prompt.to_dict(),

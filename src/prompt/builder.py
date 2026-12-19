@@ -177,9 +177,9 @@ class PromptBuilder:
                 }
             )
 
-        # Layer 4: Active Trajectory (Tier 2 Rolling Turn Buffer).
-        for turn in snapshot.active_turns:
-            messages.extend(self._format_turn_messages(turn))
+        # Layer 4: Active Trajectory (Tier 2 Rolling Turn Buffer, grouped by step_index).
+        for group in self._group_turns_by_step(snapshot.active_turns):
+            messages.extend(self._format_turn_group_messages(group))
 
         # Inject Layer 5 epilogue warning only near max_steps so the agent wraps up cleanly.
         remaining = max_steps - step_index
@@ -196,55 +196,88 @@ class PromptBuilder:
 
         return messages
 
-    def _format_turn_messages(self, turn: ProjectedTurn) -> list[dict[str, Any]]:
-        """Render one ``ProjectedTurn`` into OpenAI or text-ReAct chat messages.
+    @staticmethod
+    def _group_turns_by_step(turns: tuple[ProjectedTurn, ...] | list[ProjectedTurn]) -> list[list[ProjectedTurn]]:
+        """Group consecutive tool turns sharing the same ``step_index`` into one LLM turn.
 
-        Exists to keep memory storage protocol-agnostic across native and text modes.
+        Exists so OpenAI/vLLM receives a single assistant message with all emitted tool_calls[]
+        followed immediately by matching role='tool' responses.
         """
+        groups: list[list[ProjectedTurn]] = []
+        for turn in turns:
+            is_tool = not turn.is_parse_feedback and bool(turn.tool_name)
+            if (
+                groups
+                and is_tool
+                and not groups[-1][0].is_parse_feedback
+                and bool(groups[-1][0].tool_name)
+                and groups[-1][0].step_index == turn.step_index
+            ):
+                groups[-1].append(turn)
+            else:
+                groups.append([turn])
+        return groups
+
+    def _format_turn_group_messages(self, group: list[ProjectedTurn]) -> list[dict[str, Any]]:
+        """Render one single- or multi-tool step group into OpenAI or text-ReAct messages."""
+        first = group[0]
         # Render parser self-correction feedback or tool-less turns as plain assistant/user pairs.
-        if turn.is_parse_feedback or not turn.tool_name:
+        if first.is_parse_feedback or not first.tool_name:
             msgs: list[dict[str, Any]] = []
-            if turn.assistant_content:
-                msgs.append({"role": "assistant", "content": turn.assistant_content})
-            msgs.append({"role": "user", "content": f"Feedback:\n{turn.observation}"})
+            if first.assistant_content:
+                msgs.append({"role": "assistant", "content": first.assistant_content})
+            msgs.append({"role": "user", "content": f"Feedback:\n{first.observation}"})
             return msgs
 
-        # Format <tool_call> tags + Observation user messages when in text_react mode.
+        # Format multiple <tool_call> blocks + combined Observations when in text_react mode.
         if self._is_text_react:
-            call_json = json.dumps(
-                {"name": turn.tool_name, "arguments": turn.tool_arguments},
-                ensure_ascii=False,
-            )
+            call_blocks = [
+                f"<tool_call>{json.dumps({'name': t.tool_name, 'arguments': t.tool_arguments}, ensure_ascii=False)}</tool_call>"
+                for t in group
+            ]
+            joined_calls = "\n".join(call_blocks)
             assistant_text = (
-                f"{turn.assistant_content}\n<tool_call>{call_json}</tool_call>".strip()
-                if turn.assistant_content
-                else f"<tool_call>{call_json}</tool_call>"
+                f"{first.assistant_content}\n{joined_calls}".strip()
+                if first.assistant_content
+                else joined_calls
             )
+            obs_blocks = [f"Observation ({t.tool_name}):\n{t.observation}" for t in group]
             return [
                 {"role": "assistant", "content": assistant_text},
-                {"role": "user", "content": f"Observation ({turn.tool_name}):\n{turn.observation}"},
+                {"role": "user", "content": "\n\n".join(obs_blocks)},
             ]
 
-        call_id = turn.tool_call_id or f"call_step_{turn.step_index}"
+        tool_calls_payload: list[dict[str, Any]] = []
+        tool_messages: list[dict[str, Any]] = []
+        for idx, t in enumerate(group):
+            call_id = t.tool_call_id or f"call_step_{t.step_index}_{idx}"
+            tool_calls_payload.append(
+                {
+                    "id": call_id,
+                    "type": "function",
+                    "function": {
+                        "name": t.tool_name,
+                        "arguments": json.dumps(t.tool_arguments, ensure_ascii=False),
+                    },
+                }
+            )
+            tool_messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "name": t.tool_name,
+                    "content": t.observation,
+                }
+            )
         return [
             {
                 "role": "assistant",
-                "content": turn.assistant_content or "",
-                "tool_calls": [
-                    {
-                        "id": call_id,
-                        "type": "function",
-                        "function": {
-                            "name": turn.tool_name,
-                            "arguments": json.dumps(turn.tool_arguments, ensure_ascii=False),
-                        },
-                    }
-                ],
+                "content": first.assistant_content or "",
+                "tool_calls": tool_calls_payload,
             },
-            {
-                "role": "tool",
-                "tool_call_id": call_id,
-                "name": turn.tool_name,
-                "content": turn.observation,
-            },
+            *tool_messages,
         ]
+
+    def _format_turn_messages(self, turn: ProjectedTurn) -> list[dict[str, Any]]:
+        """Render one ``ProjectedTurn`` into OpenAI or text-ReAct chat messages."""
+        return self._format_turn_group_messages([turn])

@@ -191,36 +191,54 @@ class ActionParser:
         )
 
     def _try_extract_fenced_tool_call(self, content: str) -> ParsedAction | None:
-        """Detect fenced JSON blocks containing a ``name`` key as fallback tool calls.
+        """Detect one or more fenced JSON blocks containing a ``name`` key as fallback tool calls.
 
-        Exists so models that wrap tool JSON in markdown fences still execute tools.
+        Exists so models that wrap single or batched tool JSON in markdown fences still execute tools.
         """
-        match = self._FENCED_JSON_RE.search(content)
+        matches = list(self._FENCED_JSON_RE.finditer(content))
         # Ignore plain prose responses without fenced JSON.
-        if not match:
-            return None
-        candidate_raw = match.group(1)
-        try:
-            obj = json.loads(candidate_raw)
-        except json.JSONDecodeError:
-            return None
-        # Treat fenced JSON without a 'name' key as illustrative final-answer prose, not a tool call.
-        if not isinstance(obj, dict) or "name" not in obj:
+        if not matches:
             return None
 
-        parsed, err = self._parse_json_tool_payload(candidate_raw, call_id="fenced_call_0")
-        # Return parse feedback when a fenced tool call has invalid arguments.
-        if err is not None:
-            return ParsedAction(
-                kind=ActionKind.PARSE_ERROR,
-                assistant_content=content,
-                error_message=err,
-            )
-        assert parsed is not None
+        validated: list[ParsedToolCall] = []
+        matched_spans: list[tuple[int, int]] = []
+        for idx, match in enumerate(matches):
+            candidate_raw = match.group(1)
+            try:
+                obj = json.loads(candidate_raw)
+            except json.JSONDecodeError:
+                continue
+            # Treat fenced JSON without a 'name' key as illustrative prose, not a tool call.
+            if not isinstance(obj, dict) or "name" not in obj:
+                continue
+
+            parsed, err = self._parse_json_tool_payload(candidate_raw, call_id=f"fenced_call_{idx}")
+            # Return parse feedback when a fenced tool call has invalid arguments.
+            if err is not None:
+                return ParsedAction(
+                    kind=ActionKind.PARSE_ERROR,
+                    assistant_content=content,
+                    error_message=err,
+                )
+            assert parsed is not None
+            validated.append(parsed)
+            matched_spans.append(match.span())
+
+        if not validated:
+            return None
+
+        # Remove only the matched tool-call fences while keeping any surrounding prose.
+        parts: list[str] = []
+        cursor = 0
+        for start, end in matched_spans:
+            parts.append(content[cursor:start])
+            cursor = end
+        parts.append(content[cursor:])
+        cleaned = "".join(parts).strip()
         return ParsedAction(
             kind=ActionKind.TOOL_CALLS,
-            tool_calls=(parsed,),
-            assistant_content=self._FENCED_JSON_RE.sub("", content).strip(),
+            tool_calls=tuple(validated),
+            assistant_content=cleaned,
         )
 
     def _parse_json_tool_payload(
