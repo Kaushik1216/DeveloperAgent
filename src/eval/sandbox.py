@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -99,6 +100,19 @@ def _extract_test_files(test_patch: str) -> list[str]:
     return strict_files or dir_fallback_files
 
 
+_MISSING_MODULE_RE = re.compile(r"ModuleNotFoundError:\s+No module named ['\"]([a-zA-Z0-9_.-]+)['\"]")
+
+
+def _extract_missing_modules(output: str) -> list[str]:
+    """Extract unique top-level missing module names from pytest collection/import errors."""
+    found: list[str] = []
+    for match in _MISSING_MODULE_RE.finditer(output):
+        top = match.group(1).split(".", 1)[0].strip()
+        if top and top not in found:
+            found.append(top)
+    return found
+
+
 class TaskWorkspaceManager:
     """Manages isolated git copies for Agent Phase execution and Verification Phase testing."""
 
@@ -125,6 +139,7 @@ class TaskWorkspaceManager:
             if docker_manager is not None
             else (DockerSandboxManager(docker_config) if use_docker else None)
         )
+        self._container_baseline_pkgs: dict[str, dict[str, str]] = {}
 
     def _build_scoped_test_command(self, test_patch: str) -> str:
         """Scope default pytest command to files modified in ``test_patch`` when available."""
@@ -234,9 +249,23 @@ class TaskWorkspaceManager:
                 task.repo,
                 configure_pytest=False,
             )
+            self._container_baseline_pkgs[container_id] = self.docker_manager.snapshot_installed_packages(
+                container_id
+            )
             yield container_id
         finally:
+            self._container_baseline_pkgs.pop(container_id, None)
             self.docker_manager.stop_container(container_id)
+
+    def capture_docker_new_packages(self, container_id: str) -> list[str]:
+        """Return ``pkg==version`` list newly installed inside the agent container since setup."""
+        if self.docker_manager is None:
+            raise RuntimeError("TaskWorkspaceManager was initialized with use_docker=False.")
+        baseline = self._container_baseline_pkgs.get(container_id)
+        if baseline is None:
+            return []
+        current = self.docker_manager.snapshot_installed_packages(container_id)
+        return self.docker_manager.diff_installed_packages(baseline, current)
 
     def capture_docker_git_diff(self, container_id: str) -> str:
         """Capture all modified and newly created files inside a Docker sandbox as a unified diff."""
@@ -254,13 +283,19 @@ class TaskWorkspaceManager:
             raise RuntimeError("TaskWorkspaceManager was initialized with use_docker=False.")
         return self.docker_manager.build_environment_snapshot(container_id, workspace_name)
 
-    def verify_patch(self, task: EvalTask, agent_patch: str) -> VerificationResult:
+    def verify_patch(
+        self,
+        task: EvalTask,
+        agent_patch: str,
+        *,
+        extra_packages: list[str] | None = None,
+    ) -> VerificationResult:
         """Apply ``agent_patch`` + ``task.test_patch`` to a fresh copy and run pytest.
 
         Exists to verify fixes hermetically without trusting any test edits made by the agent.
         """
         if self.use_docker:
-            return self._verify_patch_docker(task, agent_patch)
+            return self._verify_patch_docker(task, agent_patch, extra_packages=extra_packages)
 
         source = self.resolve_snapshot_path(task.repo, instance_id=task.instance_id)
         temp_root = Path(tempfile.mkdtemp(prefix="devagent_verify_"))
@@ -340,7 +375,13 @@ class TaskWorkspaceManager:
         finally:
             _safe_rmtree(temp_root)
 
-    def _verify_patch_docker(self, task: EvalTask, agent_patch: str) -> VerificationResult:
+    def _verify_patch_docker(
+        self,
+        task: EvalTask,
+        agent_patch: str,
+        *,
+        extra_packages: list[str] | None = None,
+    ) -> VerificationResult:
         """Verify ``agent_patch`` + ``task.test_patch`` inside a fresh Docker container."""
         assert self.docker_manager is not None
         source = self.resolve_snapshot_path(task.repo, instance_id=task.instance_id)
@@ -377,15 +418,39 @@ class TaskWorkspaceManager:
                 task.repo,
                 configure_pytest=True,
             )
+            if extra_packages:
+                self.docker_manager.install_packages_in_container(container_id, list(extra_packages))
 
             cmd = self._build_scoped_test_command(task.test_patch)
+            attempted_mods: set[str] = set()
+            code, out, err = 0, "", ""
+            for _ in range(4):
+                code, out, err = self.docker_manager.exec_in_container(
+                    container_id,
+                    cmd,
+                    timeout_s=self.test_timeout_s,
+                    env={"CI": "true", "GIT_TERMINAL_PROMPT": "0", "PAGER": "cat"},
+                )
+                combined_out = (out + "\n" + err).strip()
+                # Auto-install missing test-only modules (e.g. inline_snapshot) and retry pytest.
+                if code != 2:
+                    break
+                missing = [m for m in _extract_missing_modules(combined_out) if m not in attempted_mods]
+                if not missing:
+                    break
+                attempted_mods.update(missing)
+                ok_inst = False
+                for mod in missing:
+                    inst_ok, _ = self.docker_manager.install_packages_in_container(
+                        container_id,
+                        [mod.replace("_", "-")],
+                        timeout_s=120,
+                    )
+                    if inst_ok:
+                        ok_inst = True
+                if not ok_inst:
+                    break
 
-            code, out, err = self.docker_manager.exec_in_container(
-                container_id,
-                cmd,
-                timeout_s=self.test_timeout_s,
-                env={"CI": "true", "GIT_TERMINAL_PROMPT": "0", "PAGER": "cat"},
-            )
             combined_out = (out + "\n" + err).strip()
             return self._build_verification_result(
                 exit_code=None if code == 124 else code,

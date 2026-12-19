@@ -507,12 +507,18 @@ class JobManager:
                 cancel_event=cancel_event,
             )
             task_rec.generated_patch = ws_mgr.capture_docker_git_diff(container_id)
+            cap_pkgs = getattr(ws_mgr, "capture_docker_new_packages", None)
+            extra_packages = cap_pkgs(container_id) if callable(cap_pkgs) else []
             self.store.save_patch(manifest.job_id, task_rec.task_folder, task_rec.generated_patch)
 
         if manifest.verify_tests:
             from src.tools.formatting import cap_head_tail_output
 
-            verification = ws_mgr.verify_patch(eval_task, task_rec.generated_patch)
+            verification = (
+                ws_mgr.verify_patch(eval_task, task_rec.generated_patch, extra_packages=extra_packages)
+                if extra_packages
+                else ws_mgr.verify_patch(eval_task, task_rec.generated_patch)
+            )
             capped_out, _ = cap_head_tail_output(
                 verification.output,
                 4000,

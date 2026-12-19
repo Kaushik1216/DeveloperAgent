@@ -472,3 +472,36 @@ def test_react_agent_records_final_answer_and_reasoning_tokens(tmp_path: Path) -
     assert len(rows) == 1
     assert rows[0]["assistant_content"] == "All done."
     assert rows[0]["reasoning_content"] == "Checked carefully."
+
+
+def test_loop_guard_preserves_unrelated_reads_across_edits(tmp_path: Path) -> None:
+    (tmp_path / "target.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "scratch.py").write_text("y = 1\n", encoding="utf-8")
+
+    # Sequence: read target, edit scratch (unrelated), read target, edit scratch, read target -> must nudge!
+    actions = [
+        [FakeToolCall("c1", "read_file", "{}", {"path": "target.py"})],
+        [FakeToolCall("c2", "edit_file", "{}", {"path": "scratch.py", "old_str": "y = 1", "new_str": "y = 2"})],
+        [FakeToolCall("c3", "read_file", "{}", {"path": "target.py"})],
+        [FakeToolCall("c4", "edit_file", "{}", {"path": "scratch.py", "old_str": "y = 2", "new_str": "y = 3"})],
+        [FakeToolCall("c5", "read_file", "{}", {"path": "target.py"})],
+    ]
+    idx = 0
+
+    class ScriptedLLM:
+        def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None) -> FakeResponse:
+            nonlocal idx
+            if idx < len(actions):
+                tcs = actions[idx]
+                idx += 1
+                return FakeResponse(tool_calls=tcs)
+            return FakeResponse(content="Done.")
+
+    state = ReactAgent(
+        llm_client=ScriptedLLM(),
+        registry=create_default_registry(tmp_path),
+        workspace_root=tmp_path,
+        config=AgentConfig(max_steps=10),
+    ).run("Test")
+    assert state.status == AgentStatus.COMPLETED
+    assert any(s.loop_nudge for s in state.steps if s.tool_name == "read_file")

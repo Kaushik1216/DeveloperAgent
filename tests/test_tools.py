@@ -266,3 +266,16 @@ def test_search_code_prioritizes_source_over_docs_and_list_dir_uses_bfs(tmp_path
     shell_tool = reg.get("run_shell")
     assert shell_tool._max_timeout_s == 60  # type: ignore[attr-defined]
 
+
+def test_edit_file_warns_on_python_syntax_error(tmp_path: Path) -> None:
+    target = tmp_path / "broken.py"
+    target.write_text("def f():\n    return 1\n", encoding="utf-8")
+    res = EditFileTool(WorkspaceSandbox(tmp_path)).execute(
+        path="broken.py",
+        old_str="return 1",
+        new_str="return (1",
+    )
+    assert res.success
+    assert res.metadata["syntax_error"] is True
+    assert "WARNING: SyntaxError" in res.output
+

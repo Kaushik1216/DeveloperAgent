@@ -38,7 +38,7 @@ class DockerConfig:
     memory_limit: str = "4g"
     cpus: str = "2"
     container_workspace: str = "/workspace"
-    network_mode: str = "none"
+    network_mode: str = "bridge"
     wheels_dir: Path | None = Path("eval-data/dataset/wheels")
     setup_script_path: Path | None = Path("eval-data/dataset/sandbox/setup.py")
     auto_start_docker_desktop: bool = True
@@ -433,6 +433,80 @@ class DockerSandboxManager:
         )
         return (code == 0), (err.strip() or out.strip())
 
+    def snapshot_installed_packages(self, container_id: str) -> dict[str, str]:
+        """Return ``{normalized_name: version}`` for non-editable packages installed in ``container_id``."""
+        script = (
+            "import json, re\n"
+            "from importlib import metadata\n"
+            "pkgs = {}\n"
+            "for dist in metadata.distributions():\n"
+            "    name = dist.metadata.get('Name')\n"
+            "    if not name:\n"
+            "        continue\n"
+            "    try:\n"
+            "        direct = dist.read_text('direct_url.json')\n"
+            "        if direct and '\"/workspace\"' in direct:\n"
+            "            continue\n"
+            "        if direct and '\"editable\": true' in direct.lower():\n"
+            "            continue\n"
+            "    except Exception:\n"
+            "        pass\n"
+            "    norm = re.sub(r'[-_.]+', '-', name).lower()\n"
+            "    pkgs[norm] = dist.version\n"
+            "print(json.dumps(pkgs))\n"
+        )
+        code, out, err = self.exec_in_container(
+            container_id,
+            "python3 -",
+            timeout_s=30,
+            input_bytes=script.encode("utf-8"),
+        )
+        if code != 0 or not out.strip():
+            logger.warning("Failed to snapshot installed packages (code=%s): %s", code, (err or out).strip()[:300])
+            return {}
+        try:
+            data = json.loads(out.strip())
+            return {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else {}
+        except json.JSONDecodeError:
+            return {}
+
+    @staticmethod
+    def diff_installed_packages(before: dict[str, str], after: dict[str, str]) -> list[str]:
+        """Return ``name==version`` specs for packages newly installed or upgraded in execution."""
+        changed: list[str] = []
+        for name in sorted(after):
+            ver = after[name]
+            if before.get(name) != ver:
+                changed.append(f"{name}=={ver}")
+        return changed
+
+    def install_packages_in_container(
+        self,
+        container_id: str,
+        packages: list[str],
+        *,
+        timeout_s: int = 180,
+    ) -> tuple[bool, str]:
+        """Install Python packages in ``container_id`` using ``/wheels`` cache + PyPI fallback."""
+        cleaned = [p.strip() for p in packages if p and p.strip()]
+        if not cleaned:
+            return True, ""
+        # Use /wheels as find-links when mounted so cached wheels install quickly, allowing PyPI fallback.
+        cmd_parts = [
+            "python3 -m pip install --no-input --prefer-binary",
+            "$([ -d /wheels ] && echo '--find-links=/wheels')",
+            *[json.dumps(p) for p in cleaned],
+        ]
+        code, out, err = self.exec_in_container(
+            container_id,
+            " ".join(cmd_parts),
+            timeout_s=timeout_s,
+        )
+        if code != 0:
+            logger.warning("pip install failed (code=%s) for %s: %s", code, cleaned, (err or out).strip()[:400])
+            return False, (err or out).strip()
+        return True, (out or "").strip()
+
     def build_environment_snapshot(
         self,
         container_id: str,
@@ -445,7 +519,7 @@ class DockerSandboxManager:
         py_script = (
             "import json, pathlib, platform, sys\n"
             "ignore = {'.git','.hg','.svn','__pycache__','.pytest_cache','.mypy_cache','.ruff_cache',"
-            "'.tox','.nox','.venv','venv','node_modules','dist','build','.eggs'}\n"
+            "'.tox','.nox','.venv','venv','node_modules','dist','build','.eggs','.pdm-build'}\n"
             "root = pathlib.Path('/workspace')\n"
             f"max_depth = {int(max_depth)}\n"
             f"max_entries = {int(max_entries)}\n"

@@ -91,6 +91,7 @@ class ReactAgent:
         self.loop_detector = LoopDetector(self.config.loop_guard)
         self.on_step = on_step
         self.trace_sink = trace_sink
+        self._action_hash_targets: dict[str, tuple[str, str | None]] = {}
         # Detect whether the injected LLM client accepts optional parallel_tool_calls without breaking mocks.
         sig_params = inspect.signature(self.llm_client.chat).parameters
         self._supports_parallel_tool_calls = "parallel_tool_calls" in sig_params or any(
@@ -124,6 +125,7 @@ class ReactAgent:
         Exists as the main state-machine driver enforcing step, parse, and stall bounds.
         """
         active_sink = trace_sink if trace_sink is not None else self.trace_sink
+        self._action_hash_targets = {}
         state = AgentState(
             task_id=task_id,
             user_prompt=task_prompt,
@@ -372,6 +374,11 @@ class ReactAgent:
                 call.name,
                 call.arguments,
             )
+            arg_path = call.arguments.get("path") if isinstance(call.arguments, dict) else None
+            self._action_hash_targets[guard.action_hash] = (
+                call.name,
+                arg_path if isinstance(arg_path, str) else None,
+            )
             if guard.decision == LoopDecision.STALL:
                 step = StepRecord(
                     step_index=state.step_index,
@@ -431,9 +438,22 @@ class ReactAgent:
             results = []
             for call, _ in guarded_calls:
                 res = self.registry.dispatch(call.name, call.arguments)
-                # Reset repeat-loop window after a successful edit so post-edit reads stay fresh.
+                # Reset loop history only for the edited file and shell commands so unrelated repeat reads stay guarded.
                 if res.success and call.name in {"edit_file", "write_file"}:
-                    state.action_history_hashes.clear()
+                    edited_path = (
+                        res.metadata.get("path")
+                        if isinstance(res.metadata, dict) and isinstance(res.metadata.get("path"), str)
+                        else (call.arguments.get("path") if isinstance(call.arguments, dict) else None)
+                    )
+                    state.action_history_hashes[:] = [
+                        h
+                        for h in state.action_history_hashes
+                        if self._action_hash_targets.get(h, ("", None))[0] != "run_shell"
+                        and (
+                            edited_path is None
+                            or self._action_hash_targets.get(h, ("", None))[1] != edited_path
+                        )
+                    ]
                 results.append(res)
 
         batch_duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)

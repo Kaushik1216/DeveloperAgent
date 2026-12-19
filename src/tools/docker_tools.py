@@ -411,7 +411,14 @@ try:
         tofile=f"b/{rel_p}",
         n=3,
     )).rstrip()
-    emit(True, output=f"Edited '{rel_p}'.\\n{diff}", metadata={'path': rel_p, 'match_count': 1, 'modified': True})
+    syntax_note = ''
+    if rel_p.endswith('.py'):
+        import ast
+        try:
+            ast.parse(updated_norm, filename=rel_p)
+        except SyntaxError as exc:
+            syntax_note = f"\\nWARNING: SyntaxError in '{rel_p}' at line {exc.lineno}: {exc.msg}. Fix it immediately."
+    emit(True, output=f"Edited '{rel_p}'.\\n{diff}{syntax_note}", metadata={'path': rel_p, 'match_count': 1, 'modified': True, 'syntax_error': bool(syntax_note)})
 except Exception as exc:
     emit(False, error=str(exc))
 """

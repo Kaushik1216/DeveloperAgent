@@ -27,6 +27,7 @@ DEFAULT_IGNORE_DIRS: frozenset[str] = frozenset(
         "dist",
         "build",
         ".eggs",
+        ".pdm-build",
     }
 )
 

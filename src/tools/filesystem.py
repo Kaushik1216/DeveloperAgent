@@ -379,11 +379,19 @@ class EditFileTool(BaseTool):
             )
         )
         diff_text = "".join(diff_lines).rstrip()
+        syntax_note = ""
+        if rel.endswith(".py"):
+            import ast
+
+            try:
+                ast.parse(updated_normalized, filename=rel)
+            except SyntaxError as exc:
+                syntax_note = f"\nWARNING: SyntaxError in '{rel}' at line {exc.lineno}: {exc.msg}. Fix it immediately."
         return ToolResult(
             tool_name=self.spec.name,
             success=True,
-            output=f"Edited '{rel}'.\n{diff_text}",
-            metadata={"path": rel, "match_count": 1, "modified": True},
+            output=f"Edited '{rel}'.\n{diff_text}{syntax_note}",
+            metadata={"path": rel, "match_count": 1, "modified": True, "syntax_error": bool(syntax_note)},
         )
 
     @staticmethod

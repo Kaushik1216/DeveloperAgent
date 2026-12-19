@@ -168,6 +168,7 @@ class EvalRunner:
         state: AgentState | None = None
         verification: VerificationResult | None = None
         generated_patch = ""
+        extra_packages: list[str] = []
 
         try:
             if self.workspace_manager.use_docker:
@@ -183,6 +184,8 @@ class EvalRunner:
                     )
                     state = agent.run(task.problem_statement, task_id=task.instance_id)
                     generated_patch = self.workspace_manager.capture_docker_git_diff(container_id)
+                    cap_pkgs = getattr(self.workspace_manager, "capture_docker_new_packages", None)
+                    extra_packages = cap_pkgs(container_id) if callable(cap_pkgs) else []
             else:
                 with self.workspace_manager.open_task_workspace(task) as workspace:
                     agent = self.agent_factory.build_agent(workspace)
@@ -208,7 +211,11 @@ class EvalRunner:
 
         # Run ground-truth test_patch + pytest in a second clean workspace unless skipped.
         if self.config.verify_tests:
-            verification = self.workspace_manager.verify_patch(task, generated_patch)
+            verification = (
+                self.workspace_manager.verify_patch(task, generated_patch, extra_packages=extra_packages)
+                if extra_packages
+                else self.workspace_manager.verify_patch(task, generated_patch)
+            )
 
         wall_s = time.perf_counter() - t0
         passed = verification.passed if verification is not None else (state.status == AgentStatus.COMPLETED)

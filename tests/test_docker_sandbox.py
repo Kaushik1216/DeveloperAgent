@@ -137,11 +137,13 @@ def test_docker_sandbox_tools_and_eval_isolation(tmp_path: Path) -> None:
         assert "(unavailable)" not in snap.render()
         assert "calc.py" in snap.render()
 
-        # Verify container runs without external network access (--network none).
-        net_res = reg.get("run_shell").execute(
-            command="python3 -c \"import socket; socket.create_connection(('1.1.1.1', 443), 2)\""
-        )
-        assert not net_res.success
+        # Verify default DockerConfig enables network access ("bridge") for dependency installs.
+        assert mgr.config.network_mode == "bridge"
+        assert mgr.diff_installed_packages({"a": "1.0"}, {"a": "1.0", "b": "2.0", "c": "3.1"}) == [
+            "b==2.0",
+            "c==3.1",
+        ]
+        assert ws_mgr.capture_docker_new_packages(container_id) == []
 
     # 2. Verify full EvalRunner pipeline inside Docker (Container A + Container B verification).
     out_dir = tmp_path / "results"
