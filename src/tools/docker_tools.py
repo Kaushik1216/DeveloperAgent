@@ -98,6 +98,8 @@ class DockerCLIExecutor:
             "TERM=dumb",
             "-e",
             "PYTHONUNBUFFERED=1",
+            "-e",
+            "PYTEST_ADDOPTS=-p no:anyio -W ignore::DeprecationWarning -W ignore::UserWarning",
             self.container_id,
             "timeout",
             "-k",
