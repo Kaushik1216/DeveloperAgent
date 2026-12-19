@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import re
+import shlex
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -59,7 +60,14 @@ class AgentConfig:
 
 
 _TEST_CMD_RE = re.compile(r"\b(?:pytest|unittest|tox|nox|python3?)\b", re.IGNORECASE)
+_PYTEST_OR_RUNNER_RE = re.compile(r"\b(?:pytest|unittest|tox|nox)\b", re.IGNORECASE)
 _RM_CMD_RE = re.compile(r"\brm\s+(?:-[a-zA-Z]+\s+)*(.+)")
+_PY_REMOVE_RE = re.compile(r"(?:os\.remove|os\.unlink)\(\s*['\"]([^'\"]+)['\"]\s*\)")
+
+
+def _norm_rel_path(raw: str) -> str:
+    """Normalize a workspace-relative path for consistent set membership checks."""
+    return raw.replace("\\", "/").lstrip("./").rstrip("/")
 
 
 def _is_verification_command(command: str) -> bool:
@@ -69,10 +77,101 @@ def _is_verification_command(command: str) -> bool:
 
 def _is_root_scratch_test_file(rel_path: str) -> bool:
     """Identify ad-hoc root-level scratch scripts like ``test_foo.py``."""
-    norm = rel_path.replace("\\", "/").lstrip("./")
+    norm = _norm_rel_path(rel_path)
     if "/" in norm or not norm.endswith(".py"):
         return False
     return norm.startswith("test_") or norm.endswith("_test.py")
+
+
+def _command_targets_existing_tests(command: str, created_files: set[str]) -> bool:
+    """Return True when ``command`` runs at least one pre-existing repo test target.
+
+    Prevents the agent from satisfying the Verification Gate solely by writing and
+    passing its own new test file or an inline ``python3 -c`` snippet.
+    """
+    cmd = (command or "").strip()
+    if not cmd:
+        return False
+    try:
+        tokens = shlex.split(cmd)
+    except ValueError:
+        tokens = cmd.split()
+    if not tokens:
+        return False
+
+    # Reject inline snippets such as `python3 -c "..."`.
+    if "-c" in tokens and any(t.lower().endswith(("python", "python3", "python.exe")) for t in tokens[:3]):
+        return False
+
+    # Split shell compound commands and evaluate if any segment runs existing tests.
+    segments: list[list[str]] = []
+    cur: list[str] = []
+    for tok in tokens:
+        if tok in {"&&", "||", ";", "|"}:
+            if cur:
+                segments.append(cur)
+                cur = []
+        else:
+            cur.append(tok)
+    if cur:
+        segments.append(cur)
+
+    norm_created = {_norm_rel_path(p) for p in created_files}
+
+    for seg in segments:
+        if not seg:
+            continue
+        seg_str = " ".join(seg)
+        if not _PYTEST_OR_RUNNER_RE.search(seg_str):
+            # Allow standalone `python test_existing.py` only when the file was not created by the agent.
+            for tok in seg[1:]:
+                if tok.startswith("-"):
+                    continue
+                target = _norm_rel_path(tok.split("::", 1)[0])
+                base = target.rsplit("/", 1)[-1]
+                if target.endswith(".py") and (
+                    base.startswith("test_") or base.endswith("_test.py") or target.startswith("tests/")
+                ):
+                    if target not in norm_created:
+                        return True
+            continue
+
+        # Locate runner token (`pytest`, `tox`, `nox`, or `unittest`).
+        runner_idx = -1
+        runner_name = ""
+        for i, tok in enumerate(seg):
+            low = tok.lower().rsplit("/", 1)[-1]
+            if low in {"pytest", "pytest.exe", "tox", "nox", "unittest"}:
+                runner_idx = i
+                runner_name = low
+                break
+        if runner_name in {"tox", "nox"}:
+            return True
+
+        # Extract positional test targets after runner token (skip flags and flag values).
+        skip_next = False
+        targets: list[str] = []
+        for tok in seg[runner_idx + 1 :]:
+            if skip_next:
+                skip_next = False
+                continue
+            if tok in {"-k", "-m", "-W", "-p", "-o", "-c", "--maxfail", "--ignore", "--deselect", "--rootdir", "--timeout"}:
+                skip_next = True
+                continue
+            if tok.startswith("-"):
+                continue
+            if tok == "discover":
+                continue
+            targets.append(_norm_rel_path(tok.split("::", 1)[0]))
+
+        # Unscoped `pytest` / `pytest -q` runs the pre-existing test suite.
+        if not targets:
+            return True
+
+        if any(t not in norm_created for t in targets):
+            return True
+
+    return False
 
 
 def _is_context_overflow_error(exc: Exception) -> bool:
@@ -114,7 +213,9 @@ class ReactAgent:
         self._action_hash_targets: dict[str, tuple[str, str | None]] = {}
         self._last_edit_step = 0
         self._last_test_pass_step = 0
+        self._last_existing_test_pass_step = 0
         self._last_test_fail_step = 0
+        self._created_files: set[str] = set()
         self._created_scratch_files: set[str] = set()
         self._verification_nudges_used = 0
         # Detect whether the injected LLM client accepts optional parallel_tool_calls without breaking mocks.
@@ -153,7 +254,9 @@ class ReactAgent:
         self._action_hash_targets = {}
         self._last_edit_step = 0
         self._last_test_pass_step = 0
+        self._last_existing_test_pass_step = 0
         self._last_test_fail_step = 0
+        self._created_files = set()
         self._created_scratch_files = set()
         self._verification_nudges_used = 0
         state = AgentState(
@@ -506,10 +609,18 @@ class ReactAgent:
                         if isinstance(res.metadata, dict) and isinstance(res.metadata.get("path"), str)
                         else (call.arguments.get("path") if isinstance(call.arguments, dict) else None)
                     )
-                    if edited_path and not _is_root_scratch_test_file(edited_path):
-                        self._last_edit_step = state.step_index
-                    elif edited_path and call.name == "write_file":
-                        self._created_scratch_files.add(edited_path.replace("\\", "/").lstrip("./"))
+                    if edited_path:
+                        norm_edited = _norm_rel_path(edited_path)
+                        if call.name == "write_file" and (res.output or "").startswith("Created '"):
+                            self._created_files.add(norm_edited)
+                        if _is_root_scratch_test_file(norm_edited):
+                            if call.name == "write_file":
+                                self._created_scratch_files.add(norm_edited)
+                        elif norm_edited not in self._created_files or not (
+                            norm_edited.startswith("tests/")
+                            or norm_edited.rsplit("/", 1)[-1].startswith("test_")
+                        ):
+                            self._last_edit_step = state.step_index
                     state.action_history_hashes[:] = [
                         h
                         for h in state.action_history_hashes
@@ -525,11 +636,15 @@ class ReactAgent:
                         rm_match = _RM_CMD_RE.search(cmd_str)
                         if rm_match:
                             for tok in rm_match.group(1).split():
-                                cleaned = tok.strip("'\";&|").replace("\\", "/").lstrip("./")
+                                cleaned = _norm_rel_path(tok.strip("'\";&|"))
                                 self._created_scratch_files.discard(cleaned)
+                        for py_rm in _PY_REMOVE_RE.finditer(cmd_str):
+                            self._created_scratch_files.discard(_norm_rel_path(py_rm.group(1)))
                     if _is_verification_command(cmd_str):
                         if res.success:
                             self._last_test_pass_step = state.step_index
+                            if _command_targets_existing_tests(cmd_str, self._created_files):
+                                self._last_existing_test_pass_step = state.step_index
                         else:
                             self._last_test_fail_step = state.step_index
                 results.append(res)
@@ -694,11 +809,17 @@ class ReactAgent:
             return None
 
         issues: list[str] = []
-        if self._last_edit_step > 0 and self._last_test_pass_step < self._last_edit_step:
+        if self._last_edit_step > 0 and self._last_existing_test_pass_step < self._last_edit_step:
             if self._last_test_fail_step > self._last_test_pass_step:
                 issues.append(
                     f"your last test/check at step {self._last_test_fail_step} FAILED and "
                     f"no passing run has occurred since your edit at step {self._last_edit_step}"
+                )
+            elif self._last_test_pass_step >= self._last_edit_step:
+                issues.append(
+                    f"after your edit at step {self._last_edit_step}, you only passed newly created "
+                    "or inline test(s)—no pre-existing repository test file has passed yet "
+                    "(run relevant existing test(s) under tests/ with pytest)"
                 )
             else:
                 issues.append(
@@ -719,8 +840,8 @@ class ReactAgent:
         detail = "; ".join(issues)
         return (
             f"Verification Gate: Cannot conclude yet because {detail}. "
-            "Run the relevant tests via run_shell, fix any failures until they pass, "
-            "remove any temporary scratch scripts, and only then provide your final answer."
+            "Run relevant existing repository tests via pytest in run_shell, fix any failures "
+            "until they pass, remove any temporary scratch scripts, and only then provide your final answer."
         )
 
     def _emit_step(self, step: StepRecord) -> None:

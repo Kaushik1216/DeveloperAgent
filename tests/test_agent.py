@@ -514,26 +514,29 @@ def test_action_parser_reports_length_truncation_specifically(tmp_path: Path) ->
     assert "finish_reason=length" in parsed.error_message
 
 
-def test_verification_gate_blocks_premature_finish_until_tests_pass_and_scratch_removed(
+def test_verification_gate_blocks_premature_finish_until_existing_tests_pass(
     tmp_path: Path,
 ) -> None:
     import sys
 
     (tmp_path / "app.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_existing.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
     py = sys.executable
     actions = [
         FakeResponse(tool_calls=[FakeToolCall("c1", "edit_file", "{}", {"path": "app.py", "old_str": "x = 1", "new_str": "x = 2"})]),
         FakeResponse(tool_calls=[FakeToolCall("c2", "write_file", "{}", {"path": "test_tmp.py", "content": "print('ok')\n"})]),
+        FakeResponse(tool_calls=[FakeToolCall("c2b", "write_file", "{}", {"path": "tests/test_self.py", "content": "def test_s():\n    assert True\n"})]),
         # Premature finish #1: no passing test run and scratch script remains.
         FakeResponse(content="All done!"),
-        # Run failing test.
-        FakeResponse(tool_calls=[FakeToolCall("c3", "run_shell", "{}", {"command": f'"{py}" -c "import sys; sys.exit(1)"'})]),
-        # Premature finish #2: latest test failed.
-        FakeResponse(content="Still done!"),
-        # Run passing test and clean scratch file.
-        FakeResponse(tool_calls=[FakeToolCall("c4", "run_shell", "{}", {"command": f'"{py}" test_tmp.py'})]),
-        FakeResponse(tool_calls=[FakeToolCall("c5", "run_shell", "{}", {"command": f'"{py}" -c "import os; os.remove(\'test_tmp.py\')"' if sys.platform == 'win32' else "rm test_tmp.py"})]),
-        FakeResponse(content="Verified and cleaned."),
+        # Run only the newly created test file — must NOT satisfy the gate!
+        FakeResponse(tool_calls=[FakeToolCall("c3", "run_shell", "{}", {"command": f'"{py}" -m pytest tests/test_self.py -q'})]),
+        FakeResponse(tool_calls=[FakeToolCall("c3b", "run_shell", "{}", {"command": f'"{py}" -c "import os; os.remove(\'test_tmp.py\')"' if sys.platform == "win32" else "rm test_tmp.py"})]),
+        # Premature finish #2: only self-written test passed, no existing repo test passed.
+        FakeResponse(content="Passed my new test!"),
+        # Now run a pre-existing repo test file -> passes gate!
+        FakeResponse(tool_calls=[FakeToolCall("c4", "run_shell", "{}", {"command": f'"{py}" -m pytest tests/test_existing.py -q'})]),
+        FakeResponse(content="Verified against existing tests and cleaned."),
     ]
     idx = 0
 
@@ -549,14 +552,14 @@ def test_verification_gate_blocks_premature_finish_until_tests_pass_and_scratch_
         registry=create_default_registry(tmp_path),
         workspace_root=tmp_path,
         config=AgentConfig(
-            max_steps=12,
+            max_steps=14,
             require_verification_before_finish=True,
             max_verification_nudges=3,
         ),
     ).run("Update app.py")
     assert state.status == AgentStatus.COMPLETED
     gate_msgs = [s.observation for s in state.steps if "Verification Gate:" in (s.observation or "")]
-    assert len(gate_msgs) >= 2
+    assert len(gate_msgs) == 2
     assert "without running a passing test/check" in gate_msgs[0]
     assert "test_tmp.py" in gate_msgs[0]
-    assert "FAILED" in gate_msgs[1]
+    assert "only passed newly created or inline test(s)" in gate_msgs[1]
