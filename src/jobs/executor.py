@@ -379,6 +379,7 @@ class JobManager:
         llm_client: LLMClientProtocol,
         *,
         use_docker: bool = True,
+        test_artifacts_dir: Path | None = None,
     ) -> AgentConfig:
         """Resolve per-job token, temperature, thinking, and prompt overrides onto ``AgentConfig``."""
         prompt_mode = "text_react" if manifest.mode == "text_react" else "native"
@@ -418,10 +419,12 @@ class JobManager:
             parallel_read_tools=bool(manifest.parallel_read_tools),
             require_verification_before_finish=True,
             max_verification_nudges=3,
+            run_baseline_before_loop=True,
             run_full_test_suite_on_finish=True,
             max_full_suite_retries=3,
             full_test_command=full_test_cmd,
             full_test_timeout_s=120,
+            test_artifacts_dir=test_artifacts_dir,
             prompt=PromptConfig(
                 mode=prompt_mode,
                 max_context_tokens=max_ctx,
@@ -584,6 +587,7 @@ class JobManager:
             manifest,
             llm_client,
             use_docker=not bool(task_input.workspace_path),
+            test_artifacts_dir=tdir,
         )
 
         try:
@@ -626,6 +630,8 @@ class JobManager:
         task_rec.token_totals = state.token_totals.to_dict()
         task_rec.final_answer = state.final_answer
         task_rec.failure_reason = state.failure_reason
+        if state.test_observability is not None:
+            task_rec.test_observability = state.test_observability
         task_rec.status = (
             TaskRunStatus.COMPLETED
             if state.status == AgentStatus.COMPLETED

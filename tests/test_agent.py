@@ -630,3 +630,70 @@ def test_full_repo_test_suite_hook_catches_regression_and_lets_agent_self_correc
     # Pre-existing legacy failure must NOT be flagged as a new regression.
     assert "test_old_broken" not in suite_steps[0].observation
     assert "return a + b" in (tmp_path / "calc.py").read_text(encoding="utf-8")
+
+
+def test_baseline_runs_before_loop_dumps_json_and_tracks_observability(tmp_path: Path) -> None:
+    import json
+    import sys
+
+    ws = tmp_path / "repo"
+    artifacts = tmp_path / "artifacts"
+    ws.mkdir()
+    (ws / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    (ws / "tests").mkdir()
+    (ws / "tests" / "test_calc.py").write_text(
+        "from calc import add\n\ndef test_add():\n    assert add(2, 3) == 5\n",
+        encoding="utf-8",
+    )
+    (ws / "tests" / "test_legacy_fail.py").write_text(
+        "def test_old_broken():\n    assert False\n",
+        encoding="utf-8",
+    )
+
+    baseline_existed_before_first_llm_call = False
+    actions = [
+        FakeResponse(
+            tool_calls=[
+                FakeToolCall("c1", "edit_file", "{}", {"path": "calc.py", "old_str": "return a + b", "new_str": "return a + b  # ok"})
+            ]
+        ),
+        FakeResponse(content="Done!"),
+    ]
+    idx = 0
+
+    class ObservingLLM:
+        def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None) -> FakeResponse:
+            nonlocal idx, baseline_existed_before_first_llm_call
+            if idx == 0:
+                baseline_existed_before_first_llm_call = (artifacts / "baseline_tests.json").is_file()
+            resp = actions[min(idx, len(actions) - 1)]
+            idx += 1
+            return resp
+
+    full_cmd = f'"{sys.executable}" -B -m pytest -q --tb=line --no-header --continue-on-collection-errors'
+    state = ReactAgent(
+        llm_client=ObservingLLM(),
+        registry=create_default_registry(ws),
+        workspace_root=ws,
+        config=AgentConfig(
+            max_steps=6,
+            run_baseline_before_loop=True,
+            run_full_test_suite_on_finish=True,
+            full_test_command=full_cmd,
+            full_test_timeout_s=30,
+            test_artifacts_dir=artifacts,
+        ),
+    ).run("Touch calc.py")
+
+    assert state.status == AgentStatus.COMPLETED
+    assert baseline_existed_before_first_llm_call is True
+    base_json = json.loads((artifacts / "baseline_tests.json").read_text(encoding="utf-8"))
+    post_json = json.loads((artifacts / "post_tests.json").read_text(encoding="utf-8"))
+    assert base_json["failed_count"] == 1
+    assert base_json["failed_tests"] == ["tests/test_legacy_fail.py::test_old_broken"]
+    assert post_json["diff"]["new_regressions_count"] == 0
+    assert post_json["diff"]["still_failing_count"] == 1
+    assert state.test_observability is not None
+    assert state.test_observability["baseline"]["counts"]["passed"] == 1
+    assert state.test_observability["post"]["counts"]["passed"] == 1
+    assert state.test_observability["diff"]["fixed_count"] == 0

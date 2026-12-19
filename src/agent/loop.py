@@ -54,10 +54,12 @@ class AgentConfig:
     parallel_read_tools: bool = True
     require_verification_before_finish: bool = False
     max_verification_nudges: int = 3
+    run_baseline_before_loop: bool = False
     run_full_test_suite_on_finish: bool = False
     max_full_suite_retries: int = 3
     full_test_command: str | None = None
     full_test_timeout_s: int = 120
+    test_artifacts_dir: str | Path | None = None
     loop_guard: LoopGuardConfig = field(default_factory=LoopGuardConfig)
     memory: MemoryConfig = field(default_factory=MemoryConfig)
     prompt: PromptConfig = field(default_factory=PromptConfig)
@@ -67,6 +69,7 @@ _TEST_CMD_RE = re.compile(r"\b(?:pytest|unittest|tox|nox|python3?)\b", re.IGNORE
 _PYTEST_OR_RUNNER_RE = re.compile(r"\b(?:pytest|unittest|tox|nox)\b", re.IGNORECASE)
 _PYTEST_SUMMARY_LINE_RE = re.compile(r"^(FAILED|ERROR)\s+(\S+)", re.MULTILINE)
 _PYTEST_COUNT_LINE_RE = re.compile(r"\b(?:\d+\s+(?:passed|failed|error|errors|skipped|xfailed))\b", re.IGNORECASE)
+_PYTEST_COUNT_ITEM_RE = re.compile(r"(\d+)\s+(passed|failed|errors?|skipped|xfailed|xpassed)", re.IGNORECASE)
 _RM_CMD_RE = re.compile(r"\brm\s+(?:-[a-zA-Z]+\s+)*(.+)")
 _PY_REMOVE_RE = re.compile(r"(?:os\.remove|os\.unlink)\(\s*['\"]([^'\"]+)['\"]\s*\)")
 
@@ -76,6 +79,102 @@ def _extract_pytest_failures(output: str) -> set[str]:
     marker = "short test summary info"
     section = output.split(marker, 1)[1] if marker in output else output
     return {f"{m.group(1)} {m.group(2)}" for m in _PYTEST_SUMMARY_LINE_RE.finditer(section)}
+
+
+def _parse_pytest_counts(summary_line: str) -> dict[str, int]:
+    """Parse structured test counts from pytest's summary line."""
+    counts = {"passed": 0, "failed": 0, "errors": 0, "skipped": 0, "xfailed": 0, "xpassed": 0}
+    for num, label in _PYTEST_COUNT_ITEM_RE.findall(summary_line or ""):
+        key = label.lower()
+        if key == "error":
+            key = "errors"
+        if key in counts:
+            counts[key] = int(num)
+    return counts
+
+
+def _build_test_report(
+    *,
+    phase: str,
+    command: str,
+    exit_code: int | None,
+    timed_out: bool,
+    duration_ms: float,
+    output: str,
+) -> dict[str, Any]:
+    """Construct a structured, JSON-serializable baseline/post test suite report."""
+    summary = _extract_pytest_counts_line(output) or (
+        f"timed out" if timed_out else f"exit_code={exit_code}"
+    )
+    counts = _parse_pytest_counts(summary)
+    all_bad = sorted(_extract_pytest_failures(output))
+    failed_tests = [x[7:] for x in all_bad if x.startswith("FAILED ")]
+    error_tests = [x[6:] for x in all_bad if x.startswith("ERROR ")]
+    return {
+        "phase": phase,
+        "command": command,
+        "exit_code": exit_code,
+        "timed_out": timed_out,
+        "duration_ms": round(duration_ms, 2),
+        "summary": summary,
+        "counts": counts,
+        "failed_count": len(failed_tests),
+        "error_count": len(error_tests),
+        "total_not_passed": len(all_bad),
+        "failed_tests": failed_tests,
+        "error_tests": error_tests,
+        "not_passed_entries": all_bad,
+        "output_tail": output[-8000:],
+    }
+
+
+def _build_test_observability(
+    baseline: dict[str, Any] | None,
+    post: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Compute before/after/regression/fixed observability payload for ``task.json``."""
+    base_set = set(baseline.get("not_passed_entries") or []) if baseline else set()
+    post_set = set(post.get("not_passed_entries") or []) if post else set()
+
+    def _compact(rep: dict[str, Any] | None) -> dict[str, Any] | None:
+        if rep is None:
+            return None
+        return {
+            "summary": rep["summary"],
+            "counts": rep["counts"],
+            "failed_count": rep["failed_count"],
+            "error_count": rep["error_count"],
+            "total_not_passed": rep["total_not_passed"],
+            "duration_ms": rep["duration_ms"],
+            "exit_code": rep["exit_code"],
+            "failed_tests": rep["failed_tests"],
+            "error_tests": rep["error_tests"],
+        }
+
+    diff: dict[str, Any] | None = None
+    if baseline is not None and post is not None:
+        new_regs = sorted(post_set - base_set)
+        still_failing = sorted(post_set & base_set)
+        fixed = sorted(base_set - post_set)
+        diff = {
+            "new_regressions_count": len(new_regs),
+            "new_regressions": new_regs,
+            "still_failing_count": len(still_failing),
+            "still_failing": still_failing,
+            "fixed_count": len(fixed),
+            "fixed_tests": fixed,
+            "delta_not_passed": len(post_set) - len(base_set),
+        }
+
+    return {
+        "baseline": _compact(baseline),
+        "post": _compact(post),
+        "diff": diff,
+        "artifacts": {
+            "baseline_file": "baseline_tests.json" if baseline is not None else None,
+            "post_file": "post_tests.json" if post is not None else None,
+        },
+    }
 
 
 def _extract_pytest_counts_line(output: str) -> str:
@@ -268,6 +367,8 @@ class ReactAgent:
         self._baseline_captured = False
         self._baseline_failed_tests: set[str] = set()
         self._baseline_summary: str = ""
+        self._baseline_report: dict[str, Any] | None = None
+        self._post_report: dict[str, Any] | None = None
         self._full_suite_retries_used = 0
         self._last_full_suite_pass_step = 0
         # Detect whether the injected LLM client accepts optional parallel_tool_calls without breaking mocks.
@@ -314,6 +415,8 @@ class ReactAgent:
         self._baseline_captured = False
         self._baseline_failed_tests = set()
         self._baseline_summary = ""
+        self._baseline_report = None
+        self._post_report = None
         self._full_suite_retries_used = 0
         self._last_full_suite_pass_step = 0
         state = AgentState(
@@ -331,6 +434,9 @@ class ReactAgent:
                 trajectory_path=trajectory_path,
             )
         )
+        # Explicitly run the complete repository test suite before the agent loop starts when enabled.
+        if self.config.run_baseline_before_loop and not self._baseline_captured:
+            self._capture_baseline_test_suite(mem=mem, state=state)
 
         while state.status == AgentStatus.RUNNING:
             if cancel_event is not None and cancel_event.is_set():
@@ -994,18 +1100,56 @@ class ReactAgent:
         timed_out = bool(meta.get("timed_out", False))
         return rc, res.output or (res.error or ""), timed_out, duration_ms
 
-    def _capture_baseline_test_suite(self) -> None:
-        """Record pre-existing failing/erroring test node IDs before the agent modifies code."""
+    def _dump_test_report(self, filename: str, payload: dict[str, Any]) -> None:
+        """Persist a baseline/post test suite JSON report to ``config.test_artifacts_dir``."""
+        if not self.config.test_artifacts_dir:
+            return
+        try:
+            import json as _json
+            from src.jobs.storage import atomic_write_text
+
+            target = Path(self.config.test_artifacts_dir) / filename
+            atomic_write_text(target, _json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+        except Exception:
+            pass
+
+    def _capture_baseline_test_suite(
+        self,
+        *,
+        mem: MemoryManager | None = None,
+        state: AgentState | None = None,
+    ) -> None:
+        """Run and dump pre-existing failing/erroring test node IDs before the agent modifies code."""
         self._baseline_captured = True
         if self.registry.get("run_shell") is None:
             return
-        rc, output, timed_out, _ = self._exec_full_suite_command()
-        if timed_out or rc is None:
-            self._baseline_failed_tests = set()
-            self._baseline_summary = "baseline timed out"
-            return
-        self._baseline_failed_tests = _extract_pytest_failures(output)
-        self._baseline_summary = _extract_pytest_counts_line(output) or f"exit_code={rc}"
+        cmd = self._resolve_full_test_command()
+        rc, output, timed_out, duration_ms = self._exec_full_suite_command()
+        report = _build_test_report(
+            phase="baseline",
+            command=cmd,
+            exit_code=rc,
+            timed_out=timed_out,
+            duration_ms=duration_ms,
+            output=output,
+        )
+        self._baseline_report = report
+        self._baseline_failed_tests = set(report["not_passed_entries"])
+        self._baseline_summary = report["summary"]
+        self._dump_test_report("baseline_tests.json", report)
+        if state is not None:
+            state.test_observability = _build_test_observability(self._baseline_report, self._post_report)
+        if mem is not None:
+            sample = ", ".join(report["not_passed_entries"][:8])
+            more = f" (+{report['total_not_passed'] - 8} more)" if report["total_not_passed"] > 8 else ""
+            note = (
+                f"Baseline test suite (pre-agent): {report['summary']} "
+                f"({report['failed_count']} failed, {report['error_count']} errors dumped to baseline_tests.json)"
+            )
+            if sample:
+                note += f". Sample pre-existing failures: {sample}{more}."
+            if note not in mem.pinned.notes:
+                mem.pinned.notes.append(note)
 
     def _maybe_run_full_suite_gate(
         self,
@@ -1027,7 +1171,27 @@ class ReactAgent:
 
         cmd = self._resolve_full_test_command()
         rc, output, timed_out, duration_ms = self._exec_full_suite_command()
-        counts = _extract_pytest_counts_line(output) or f"exit_code={rc}"
+        post_report = _build_test_report(
+            phase="post",
+            command=cmd,
+            exit_code=rc,
+            timed_out=timed_out,
+            duration_ms=duration_ms,
+            output=output,
+        )
+        self._post_report = post_report
+        obs = _build_test_observability(self._baseline_report, self._post_report)
+        state.test_observability = obs
+        post_dump = dict(post_report)
+        if obs["diff"] is not None:
+            post_dump["diff"] = obs["diff"]
+        self._dump_test_report("post_tests.json", post_dump)
+
+        counts = post_report["summary"]
+        current_failures = set(post_report["not_passed_entries"])
+        regressions = sorted(current_failures - self._baseline_failed_tests)
+        still_failing = sorted(current_failures & self._baseline_failed_tests)
+        fixed = sorted(self._baseline_failed_tests - current_failures)
 
         # Exit code 5 means no tests collected; treat as passing (nothing to regress).
         if not timed_out and rc in (0, 5):
@@ -1037,15 +1201,19 @@ class ReactAgent:
                 tool_call_id=f"full_suite_step_{state.step_index}",
                 arguments={"command": cmd},
                 success=True,
-                output=f"PASS ({counts})",
-                metadata={"exit_code": rc, "regressions": 0, "baseline": self._baseline_summary},
+                output=f"PASS ({counts}; fixed={len(fixed)}, still_failing={len(still_failing)})",
+                metadata={
+                    "exit_code": rc,
+                    "regressions": 0,
+                    "still_failing": len(still_failing),
+                    "fixed": len(fixed),
+                    "baseline": self._baseline_summary,
+                },
                 duration_ms=duration_ms,
                 loop_decision="ok",
             )
             return trace, None
 
-        current_failures = _extract_pytest_failures(output)
-        regressions = sorted(current_failures - self._baseline_failed_tests)
         crashed = timed_out or (rc not in (0, 1, 5) and not current_failures)
 
         if not crashed and not regressions and self._baseline_captured:
@@ -1056,11 +1224,17 @@ class ReactAgent:
                 tool_call_id=f"full_suite_step_{state.step_index}",
                 arguments={"command": cmd},
                 success=True,
-                output=f"PASS — 0 new regressions ({counts}; baseline: {self._baseline_summary})",
+                output=(
+                    f"PASS — 0 new regressions ({counts}; "
+                    f"baseline={self._baseline_summary}; "
+                    f"still_failing={len(still_failing)}, fixed={len(fixed)})"
+                ),
                 metadata={
                     "exit_code": rc,
                     "regressions": 0,
                     "baseline_failures": len(self._baseline_failed_tests),
+                    "still_failing": len(still_failing),
+                    "fixed": len(fixed),
                 },
                 duration_ms=duration_ms,
                 loop_decision="ok",

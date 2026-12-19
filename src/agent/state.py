@@ -167,6 +167,7 @@ class AgentState:
     final_answer: str = ""
     failure_reason: str | None = None
     steps: list[StepRecord] = field(default_factory=list)
+    test_observability: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize full agent state and step history to a dictionary."""
@@ -182,6 +183,7 @@ class AgentState:
             "final_answer": self.final_answer,
             "failure_reason": self.failure_reason,
             "steps": [step.to_dict() for step in self.steps],
+            "test_observability": self.test_observability,
         }
 
     @classmethod
@@ -199,6 +201,7 @@ class AgentState:
             final_answer=str(data.get("final_answer", "")),
             failure_reason=data.get("failure_reason"),
             steps=[StepRecord.from_dict(s) for s in (data.get("steps") or [])],
+            test_observability=data.get("test_observability"),
         )
 
     def to_jsonl(self) -> str:

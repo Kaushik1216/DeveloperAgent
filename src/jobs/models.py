@@ -78,6 +78,7 @@ class TaskRunRecord:
     failure_reason: str | None = None
     generated_patch: str = ""
     verification: dict[str, Any] | None = None
+    test_observability: dict[str, Any] | None = None
     started_at: str | None = None
     finished_at: str | None = None
 
@@ -105,6 +106,7 @@ class TaskRunRecord:
             failure_reason=data.get("failure_reason"),
             generated_patch=str(data.get("generated_patch", "")),
             verification=data.get("verification"),
+            test_observability=data.get("test_observability"),
             started_at=data.get("started_at"),
             finished_at=data.get("finished_at"),
         )
