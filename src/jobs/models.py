@@ -122,6 +122,8 @@ class JobManifest:
     finished_at: str | None = None
     max_steps: int = 25
     mode: str = "native"
+    max_tool_calls_per_step: int = 8
+    parallel_read_tools: bool = True
     max_context_tokens: int | None = None
     max_output_tokens: int | None = None
     temperature: float | None = None
@@ -143,6 +145,8 @@ class JobManifest:
             "finished_at": self.finished_at,
             "max_steps": self.max_steps,
             "mode": self.mode,
+            "max_tool_calls_per_step": self.max_tool_calls_per_step,
+            "parallel_read_tools": self.parallel_read_tools,
             "max_context_tokens": self.max_context_tokens,
             "max_output_tokens": self.max_output_tokens,
             "temperature": self.temperature,
@@ -166,6 +170,8 @@ class JobManifest:
             finished_at=data.get("finished_at"),
             max_steps=int(data.get("max_steps", 25)),
             mode=str(data.get("mode", "native")),
+            max_tool_calls_per_step=int(data.get("max_tool_calls_per_step", 8)),
+            parallel_read_tools=bool(data.get("parallel_read_tools", True)),
             max_context_tokens=(
                 int(data["max_context_tokens"])
                 if data.get("max_context_tokens") is not None

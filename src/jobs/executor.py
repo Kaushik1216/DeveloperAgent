@@ -117,6 +117,8 @@ class JobManager:
         task_inputs: list[JobTaskInput],
         max_steps: int = 25,
         mode: str = "native",
+        max_tool_calls_per_step: int = 8,
+        parallel_read_tools: bool = True,
         max_context_tokens: int | None = None,
         max_output_tokens: int | None = None,
         temperature: float | None = None,
@@ -171,6 +173,8 @@ class JobManager:
             status=JobStatus.QUEUED,
             max_steps=max_steps,
             mode=mode,
+            max_tool_calls_per_step=max(1, min(int(max_tool_calls_per_step), 16)),
+            parallel_read_tools=bool(parallel_read_tools),
             max_context_tokens=max_context_tokens,
             max_output_tokens=max_output_tokens,
             temperature=temperature,
@@ -219,6 +223,8 @@ class JobManager:
             task_inputs=task_inputs,
             max_steps=source.max_steps,
             mode=source.mode,
+            max_tool_calls_per_step=source.max_tool_calls_per_step,
+            parallel_read_tools=source.parallel_read_tools,
             max_context_tokens=source.max_context_tokens,
             max_output_tokens=source.max_output_tokens,
             temperature=source.temperature,
@@ -384,6 +390,8 @@ class JobManager:
 
         return AgentConfig(
             max_steps=manifest.max_steps,
+            max_tool_calls_per_step=max(1, min(int(manifest.max_tool_calls_per_step), 16)),
+            parallel_read_tools=bool(manifest.parallel_read_tools),
             prompt=PromptConfig(
                 mode=prompt_mode,
                 max_context_tokens=max_ctx,

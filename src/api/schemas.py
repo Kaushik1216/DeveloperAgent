@@ -27,6 +27,16 @@ class CreateJobRequest(BaseModel):
     tasks: list[TaskSelectionItem] = Field(..., min_length=1)
     max_steps: int = Field(default=25, ge=1, le=100)
     mode: Literal["native", "text_react"] = "native"
+    max_tool_calls_per_step: int = Field(
+        default=8,
+        ge=1,
+        le=16,
+        description="Maximum tool calls executed within a single agent step (1 = single-tool mode).",
+    )
+    parallel_read_tools: bool = Field(
+        default=True,
+        description="Run multiple read-only tool calls in the same step concurrently.",
+    )
     max_context_tokens: int | None = Field(
         default=None,
         ge=1024,

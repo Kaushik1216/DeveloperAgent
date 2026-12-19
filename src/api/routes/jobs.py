@@ -40,6 +40,8 @@ def create_job(
         task_inputs=task_inputs,
         max_steps=body.max_steps,
         mode=body.mode,
+        max_tool_calls_per_step=body.max_tool_calls_per_step,
+        parallel_read_tools=body.parallel_read_tools,
         max_context_tokens=body.max_context_tokens,
         max_output_tokens=body.max_output_tokens,
         temperature=body.temperature,
