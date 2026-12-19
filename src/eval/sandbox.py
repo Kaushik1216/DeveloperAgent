@@ -101,15 +101,23 @@ def _extract_test_files(test_patch: str) -> list[str]:
 
 
 _MISSING_MODULE_RE = re.compile(r"ModuleNotFoundError:\s+No module named ['\"]([a-zA-Z0-9_.-]+)['\"]")
+_MISSING_OPT_ASSERT_RE = re.compile(
+    r"AssertionError:\s+([a-zA-Z0-9_.-]+)\s+must be installed",
+    re.IGNORECASE,
+)
 
 
 def _extract_missing_modules(output: str) -> list[str]:
-    """Extract unique top-level missing module names from pytest collection/import errors."""
+    """Extract unique missing module names from import errors or optional-dep assertions."""
     found: list[str] = []
     for match in _MISSING_MODULE_RE.finditer(output):
         top = match.group(1).split(".", 1)[0].strip()
         if top and top not in found:
             found.append(top)
+    for match in _MISSING_OPT_ASSERT_RE.finditer(output):
+        pkg = match.group(1).strip().lower()
+        if pkg and pkg not in found:
+            found.append(pkg)
     return found
 
 
@@ -432,8 +440,8 @@ class TaskWorkspaceManager:
                     env={"CI": "true", "GIT_TERMINAL_PROMPT": "0", "PAGER": "cat"},
                 )
                 combined_out = (out + "\n" + err).strip()
-                # Auto-install missing test-only modules (e.g. inline_snapshot) and retry pytest.
-                if code != 2:
+                # Auto-install missing test-only modules (e.g. inline_snapshot) or optional deps (ujson/orjson) and retry pytest.
+                if code not in (1, 2):
                     break
                 missing = [m for m in _extract_missing_modules(combined_out) if m not in attempted_mods]
                 if not missing:

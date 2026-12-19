@@ -199,3 +199,14 @@ def test_task_id_mapping_assigns_standard_ids_and_writes_json(tmp_path: Path) ->
     )
     loaded = json.loads(out.read_text(encoding="utf-8"))
     assert loaded == mapping
+
+
+def test_extract_missing_modules_catches_import_and_optional_assertions() -> None:
+    from src.eval.sandbox import _extract_missing_modules
+
+    sample = (
+        "ModuleNotFoundError: No module named 'inline_snapshot'\n"
+        "AssertionError: ujson must be installed to use UJSONResponse\n"
+        "AssertionError: orjson must be installed to use ORJSONResponse\n"
+    )
+    assert _extract_missing_modules(sample) == ["inline_snapshot", "ujson", "orjson"]

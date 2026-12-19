@@ -405,6 +405,8 @@ class JobManager:
             max_steps=manifest.max_steps,
             max_tool_calls_per_step=max(1, min(int(manifest.max_tool_calls_per_step), 16)),
             parallel_read_tools=bool(manifest.parallel_read_tools),
+            require_verification_before_finish=True,
+            max_verification_nudges=3,
             prompt=PromptConfig(
                 mode=prompt_mode,
                 max_context_tokens=max_ctx,

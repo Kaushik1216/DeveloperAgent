@@ -505,3 +505,58 @@ def test_loop_guard_preserves_unrelated_reads_across_edits(tmp_path: Path) -> No
     ).run("Test")
     assert state.status == AgentStatus.COMPLETED
     assert any(s.loop_nudge for s in state.steps if s.tool_name == "read_file")
+
+
+def test_action_parser_reports_length_truncation_specifically(tmp_path: Path) -> None:
+    parser = ActionParser(create_default_registry(tmp_path))
+    parsed = parser.parse(FakeResponse(content="", finish_reason="length"))
+    assert parsed.kind == ActionKind.PARSE_ERROR
+    assert "finish_reason=length" in parsed.error_message
+
+
+def test_verification_gate_blocks_premature_finish_until_tests_pass_and_scratch_removed(
+    tmp_path: Path,
+) -> None:
+    import sys
+
+    (tmp_path / "app.py").write_text("x = 1\n", encoding="utf-8")
+    py = sys.executable
+    actions = [
+        FakeResponse(tool_calls=[FakeToolCall("c1", "edit_file", "{}", {"path": "app.py", "old_str": "x = 1", "new_str": "x = 2"})]),
+        FakeResponse(tool_calls=[FakeToolCall("c2", "write_file", "{}", {"path": "test_tmp.py", "content": "print('ok')\n"})]),
+        # Premature finish #1: no passing test run and scratch script remains.
+        FakeResponse(content="All done!"),
+        # Run failing test.
+        FakeResponse(tool_calls=[FakeToolCall("c3", "run_shell", "{}", {"command": f'"{py}" -c "import sys; sys.exit(1)"'})]),
+        # Premature finish #2: latest test failed.
+        FakeResponse(content="Still done!"),
+        # Run passing test and clean scratch file.
+        FakeResponse(tool_calls=[FakeToolCall("c4", "run_shell", "{}", {"command": f'"{py}" test_tmp.py'})]),
+        FakeResponse(tool_calls=[FakeToolCall("c5", "run_shell", "{}", {"command": f'"{py}" -c "import os; os.remove(\'test_tmp.py\')"' if sys.platform == 'win32' else "rm test_tmp.py"})]),
+        FakeResponse(content="Verified and cleaned."),
+    ]
+    idx = 0
+
+    class GateLLM:
+        def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None) -> FakeResponse:
+            nonlocal idx
+            resp = actions[min(idx, len(actions) - 1)]
+            idx += 1
+            return resp
+
+    state = ReactAgent(
+        llm_client=GateLLM(),
+        registry=create_default_registry(tmp_path),
+        workspace_root=tmp_path,
+        config=AgentConfig(
+            max_steps=12,
+            require_verification_before_finish=True,
+            max_verification_nudges=3,
+        ),
+    ).run("Update app.py")
+    assert state.status == AgentStatus.COMPLETED
+    gate_msgs = [s.observation for s in state.steps if "Verification Gate:" in (s.observation or "")]
+    assert len(gate_msgs) >= 2
+    assert "without running a passing test/check" in gate_msgs[0]
+    assert "test_tmp.py" in gate_msgs[0]
+    assert "FAILED" in gate_msgs[1]

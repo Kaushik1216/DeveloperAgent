@@ -97,8 +97,17 @@ class ActionParser:
         if fenced is not None:
             return fenced
 
-        # Reject completely empty model responses so the agent asks for an action or answer.
+        # Reject completely empty model responses with tailored guidance on length truncation.
         if not content:
+            if getattr(response, "finish_reason", "") == "length":
+                return ParsedAction(
+                    kind=ActionKind.PARSE_ERROR,
+                    error_message=(
+                        "Output truncated at max_tokens (finish_reason=length) before emitting a "
+                        "tool call or final answer. Keep your reasoning brief and directly invoke "
+                        "the next tool or provide a concise final answer."
+                    ),
+                )
             return ParsedAction(
                 kind=ActionKind.PARSE_ERROR,
                 error_message=(

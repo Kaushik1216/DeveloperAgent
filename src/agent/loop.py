@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -50,9 +51,28 @@ class AgentConfig:
     max_consecutive_parse_errors: int = 3
     max_tool_calls_per_step: int = 8
     parallel_read_tools: bool = True
+    require_verification_before_finish: bool = False
+    max_verification_nudges: int = 3
     loop_guard: LoopGuardConfig = field(default_factory=LoopGuardConfig)
     memory: MemoryConfig = field(default_factory=MemoryConfig)
     prompt: PromptConfig = field(default_factory=PromptConfig)
+
+
+_TEST_CMD_RE = re.compile(r"\b(?:pytest|unittest|tox|nox|python3?)\b", re.IGNORECASE)
+_RM_CMD_RE = re.compile(r"\brm\s+(?:-[a-zA-Z]+\s+)*(.+)")
+
+
+def _is_verification_command(command: str) -> bool:
+    """Return True when a shell command runs pytest/python tests or checks."""
+    return bool(_TEST_CMD_RE.search(command or ""))
+
+
+def _is_root_scratch_test_file(rel_path: str) -> bool:
+    """Identify ad-hoc root-level scratch scripts like ``test_foo.py``."""
+    norm = rel_path.replace("\\", "/").lstrip("./")
+    if "/" in norm or not norm.endswith(".py"):
+        return False
+    return norm.startswith("test_") or norm.endswith("_test.py")
 
 
 def _is_context_overflow_error(exc: Exception) -> bool:
@@ -92,6 +112,11 @@ class ReactAgent:
         self.on_step = on_step
         self.trace_sink = trace_sink
         self._action_hash_targets: dict[str, tuple[str, str | None]] = {}
+        self._last_edit_step = 0
+        self._last_test_pass_step = 0
+        self._last_test_fail_step = 0
+        self._created_scratch_files: set[str] = set()
+        self._verification_nudges_used = 0
         # Detect whether the injected LLM client accepts optional parallel_tool_calls without breaking mocks.
         sig_params = inspect.signature(self.llm_client.chat).parameters
         self._supports_parallel_tool_calls = "parallel_tool_calls" in sig_params or any(
@@ -126,6 +151,11 @@ class ReactAgent:
         """
         active_sink = trace_sink if trace_sink is not None else self.trace_sink
         self._action_hash_targets = {}
+        self._last_edit_step = 0
+        self._last_test_pass_step = 0
+        self._last_test_fail_step = 0
+        self._created_scratch_files = set()
+        self._verification_nudges_used = 0
         state = AgentState(
             task_id=task_id,
             user_prompt=task_prompt,
@@ -294,8 +324,39 @@ class ReactAgent:
         comp_tok = int(usage.get("completion_tokens", 0) or 0)
         tool_traces: list[ToolExecutionTrace] = []
 
-        # Final answer completes the run cleanly without executing any further tools.
+        # Final answer completes the run only after verification gate passes (when enabled).
         if parsed.kind == ActionKind.FINAL_ANSWER:
+            nudge_reason = self._check_verification_gate(state)
+            if nudge_reason is not None:
+                self._verification_nudges_used += 1
+                mem.record_turn(
+                    TurnRecord(
+                        step_index=state.step_index,
+                        assistant_content=parsed.final_answer,
+                        reasoning_content=response.reasoning_content,
+                        raw_observation=nudge_reason,
+                        tool_success=False,
+                        is_parse_feedback=True,
+                    )
+                )
+                step = StepRecord(
+                    step_index=state.step_index,
+                    action_kind=ActionKind.PARSE_ERROR.value,
+                    assistant_content=parsed.final_answer,
+                    reasoning_content=response.reasoning_content,
+                    observation=nudge_reason,
+                    tool_success=False,
+                    parse_error=nudge_reason,
+                    estimated_prompt_tokens=estimated_prompt_tokens,
+                    prompt_tokens=prompt_tok,
+                    completion_tokens=comp_tok,
+                    latency_ms=response.latency_ms,
+                    ttft_ms=response.ttft_ms,
+                )
+                state.steps.append(step)
+                self._emit_step(step)
+                return tool_traces, "single", 0.0
+
             mem.record_turn(
                 TurnRecord(
                     step_index=state.step_index,
@@ -445,6 +506,10 @@ class ReactAgent:
                         if isinstance(res.metadata, dict) and isinstance(res.metadata.get("path"), str)
                         else (call.arguments.get("path") if isinstance(call.arguments, dict) else None)
                     )
+                    if edited_path and not _is_root_scratch_test_file(edited_path):
+                        self._last_edit_step = state.step_index
+                    elif edited_path and call.name == "write_file":
+                        self._created_scratch_files.add(edited_path.replace("\\", "/").lstrip("./"))
                     state.action_history_hashes[:] = [
                         h
                         for h in state.action_history_hashes
@@ -454,6 +519,19 @@ class ReactAgent:
                             or self._action_hash_targets.get(h, ("", None))[1] != edited_path
                         )
                     ]
+                elif call.name == "run_shell" and isinstance(call.arguments, dict):
+                    cmd_str = str(call.arguments.get("command") or "")
+                    if res.success:
+                        rm_match = _RM_CMD_RE.search(cmd_str)
+                        if rm_match:
+                            for tok in rm_match.group(1).split():
+                                cleaned = tok.strip("'\";&|").replace("\\", "/").lstrip("./")
+                                self._created_scratch_files.discard(cleaned)
+                    if _is_verification_command(cmd_str):
+                        if res.success:
+                            self._last_test_pass_step = state.step_index
+                        else:
+                            self._last_test_fail_step = state.step_index
                 results.append(res)
 
         batch_duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -604,6 +682,45 @@ class ReactAgent:
             usage=dict(response.usage or {}),
             latency_ms=response.latency_ms,
             ttft_ms=response.ttft_ms,
+        )
+
+    def _check_verification_gate(self, state: AgentState) -> str | None:
+        """Return a corrective feedback message if the agent tries to conclude unverified."""
+        if not self.config.require_verification_before_finish:
+            return None
+        if self._verification_nudges_used >= self.config.max_verification_nudges:
+            return None
+        if (state.max_steps - state.step_index) <= 1:
+            return None
+
+        issues: list[str] = []
+        if self._last_edit_step > 0 and self._last_test_pass_step < self._last_edit_step:
+            if self._last_test_fail_step > self._last_test_pass_step:
+                issues.append(
+                    f"your last test/check at step {self._last_test_fail_step} FAILED and "
+                    f"no passing run has occurred since your edit at step {self._last_edit_step}"
+                )
+            else:
+                issues.append(
+                    f"you modified repository files (last edit at step {self._last_edit_step}) "
+                    "without running a passing test/check afterward"
+                )
+        elif self._last_test_fail_step > self._last_test_pass_step:
+            issues.append(
+                f"your last test/check at step {self._last_test_fail_step} FAILED "
+                "and has not been re-run to pass"
+            )
+        if self._created_scratch_files:
+            names = ", ".join(sorted(self._created_scratch_files))
+            issues.append(f"temporary scratch script(s) remain uncleaned: {names}")
+
+        if not issues:
+            return None
+        detail = "; ".join(issues)
+        return (
+            f"Verification Gate: Cannot conclude yet because {detail}. "
+            "Run the relevant tests via run_shell, fix any failures until they pass, "
+            "remove any temporary scratch scripts, and only then provide your final answer."
         )
 
     def _emit_step(self, step: StepRecord) -> None:
