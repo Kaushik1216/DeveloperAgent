@@ -175,3 +175,35 @@ def test_memory_defaults_retain_turns_and_preserve_search_pattern() -> None:
     )
     snap = mem.build_snapshot()
     assert "'release' in scripts glob='*.py'" in snap.working_memory_text
+
+
+def test_memory_keeps_multi_tool_step_atomic_during_compaction() -> None:
+    cfg = MemoryConfig(rolling_window_turns=3, min_rolling_turns=1)
+    mem = MemoryManager("Task", config=cfg)
+    for call_id in ("c1", "c2"):
+        mem.record_turn(
+            TurnRecord(
+                step_index=1,
+                tool_call_id=call_id,
+                tool_name="read_file",
+                tool_arguments={"path": f"{call_id}.py"},
+                raw_observation="ok",
+                tool_success=True,
+            )
+        )
+    for call_id in ("c3", "c4"):
+        mem.record_turn(
+            TurnRecord(
+                step_index=2,
+                tool_call_id=call_id,
+                tool_name="read_file",
+                tool_arguments={"path": f"{call_id}.py"},
+                raw_observation="ok",
+                tool_success=True,
+            )
+        )
+
+    # Window=3 gives raw split_idx=1 (inside step 1), so boundary must advance past step 1.
+    snap = mem.build_snapshot()
+    assert snap.compacted_turn_count == 2
+    assert [t.step_index for t in snap.active_turns] == [2, 2]

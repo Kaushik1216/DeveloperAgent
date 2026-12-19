@@ -297,3 +297,115 @@ def test_react_agent_recovers_across_multiple_overflow_compactions(tmp_path: Pat
     state = agent.run("Do task")
     assert state.status == AgentStatus.COMPLETED
     assert "Recovered after progressive compaction." in state.final_answer
+
+
+def test_action_parser_parses_multiple_text_and_fenced_tool_calls(tmp_path: Path) -> None:
+    reg = create_default_registry(tmp_path)
+    parser = ActionParser(reg)
+
+    text_multi = parser.parse(
+        FakeResponse(
+            content=(
+                "Inspecting both files.\n"
+                '<tool_call>{"name": "read_file", "arguments": {"path": "a.py"}}</tool_call>\n'
+                '<tool_call>{"name": "list_dir", "arguments": {"path": "."}}</tool_call>'
+            )
+        )
+    )
+    assert text_multi.kind == ActionKind.TOOL_CALLS
+    assert [c.name for c in text_multi.tool_calls] == ["read_file", "list_dir"]
+
+    fenced_multi = parser.parse(
+        FakeResponse(
+            content=(
+                '```json\n{"name": "read_file", "arguments": {"path": "a.py"}}\n```\n'
+                '```json\n{"name": "list_dir", "arguments": {"path": "."}}\n```'
+            )
+        )
+    )
+    assert fenced_multi.kind == ActionKind.TOOL_CALLS
+    assert [c.name for c in fenced_multi.tool_calls] == ["read_file", "list_dir"]
+
+
+def test_react_agent_executes_multiple_read_tools_in_parallel_and_groups_prompt(tmp_path: Path) -> None:
+    (tmp_path / "a.py").write_text("ALPHA = 1\n", encoding="utf-8")
+    (tmp_path / "b.py").write_text("BETA = 2\n", encoding="utf-8")
+
+    emitted: list[Any] = []
+
+    class CaptureSink:
+        def emit_step(self, event: Any) -> None:
+            emitted.append(event)
+
+    llm = ScriptedLLM(
+        [
+            FakeResponse(
+                content="Reading both files and directory.",
+                tool_calls=[
+                    FakeToolCall("c1", "read_file", "{}", {"path": "a.py"}),
+                    FakeToolCall("c2", "read_file", "{}", {"path": "b.py"}),
+                    FakeToolCall("c3", "list_dir", "{}", {"path": "."}),
+                ],
+                finish_reason="tool_calls",
+            ),
+            FakeResponse(content="Read a.py, b.py, and repo root."),
+        ]
+    )
+    agent = ReactAgent(
+        llm_client=llm,
+        registry=create_default_registry(tmp_path),
+        workspace_root=tmp_path,
+        config=AgentConfig(max_steps=5, max_tool_calls_per_step=8, parallel_read_tools=True),
+        trace_sink=CaptureSink(),
+    )
+    state = agent.run("Inspect a.py, b.py, and root")
+    assert state.status == AgentStatus.COMPLETED
+    assert state.step_index == 2
+    assert emitted[0].execution_mode == "parallel"
+    assert [t.tool_name for t in emitted[0].tool_executions] == ["read_file", "read_file", "list_dir"]
+    assert all(t.success for t in emitted[0].tool_executions)
+
+    # Step 2's outbound prompt must group all 3 calls into ONE assistant message + 3 tool replies.
+    step2_msgs = llm.calls[1]
+    assistant_tool_msgs = [m for m in step2_msgs if m.get("role") == "assistant" and m.get("tool_calls")]
+    assert len(assistant_tool_msgs) == 1
+    assert [tc["id"] for tc in assistant_tool_msgs[0]["tool_calls"]] == ["c1", "c2", "c3"]
+    tool_replies = [m for m in step2_msgs if m.get("role") == "tool"]
+    assert [m["tool_call_id"] for m in tool_replies] == ["c1", "c2", "c3"]
+
+
+def test_react_agent_runs_mixed_batch_sequentially_and_caps_overflow(tmp_path: Path) -> None:
+    emitted: list[Any] = []
+
+    class CaptureSink:
+        def emit_step(self, event: Any) -> None:
+            emitted.append(event)
+
+    llm = ScriptedLLM(
+        [
+            FakeResponse(
+                tool_calls=[
+                    FakeToolCall("w1", "write_file", "{}", {"path": "out.txt", "content": "hello\n", "overwrite": True}),
+                    FakeToolCall("r1", "read_file", "{}", {"path": "out.txt"}),
+                    FakeToolCall("l1", "list_dir", "{}", {"path": "."}),
+                ],
+                finish_reason="tool_calls",
+            ),
+            FakeResponse(content="Done writing and reading."),
+        ]
+    )
+    agent = ReactAgent(
+        llm_client=llm,
+        registry=create_default_registry(tmp_path),
+        workspace_root=tmp_path,
+        config=AgentConfig(max_steps=5, max_tool_calls_per_step=2, parallel_read_tools=True),
+        trace_sink=CaptureSink(),
+    )
+    state = agent.run("Write and read out.txt")
+    assert state.status == AgentStatus.COMPLETED
+    assert emitted[0].execution_mode == "sequential"
+    execs = emitted[0].tool_executions
+    assert len(execs) == 3
+    assert execs[0].success is True
+    assert execs[1].success is True and "hello" in execs[1].output
+    assert execs[2].success is False and execs[2].loop_decision == "skipped"

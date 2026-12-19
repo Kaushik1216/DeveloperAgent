@@ -98,7 +98,7 @@ def test_prompt_builder_triggers_memory_compaction_on_budget_overflow(tmp_path: 
     snap = EnvironmentSnapshotBuilder().build(tmp_path)
     cfg = PromptConfig(
         mode="text_react",
-        max_context_tokens=3072,
+        max_context_tokens=3328,
         max_output_tokens=512,
         budget_safety_reserve=256,
     )

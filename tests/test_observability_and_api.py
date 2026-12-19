@@ -242,6 +242,8 @@ def test_fastapi_tasks_jobs_steps_and_llm_endpoints(tmp_path: Path, monkeypatch:
                 "name": "Portal test job",
                 "max_steps": 5,
                 "mode": "native",
+                "max_tool_calls_per_step": 6,
+                "parallel_read_tools": False,
                 "max_context_tokens": 131072,
                 "max_output_tokens": 8192,
                 "use_tunnel": False,
@@ -276,6 +278,8 @@ def test_fastapi_tasks_jobs_steps_and_llm_endpoints(tmp_path: Path, monkeypatch:
             time.sleep(0.05)
 
         assert detail["status"] == JobStatus.COMPLETED.value, detail
+        assert detail["max_tool_calls_per_step"] == 6
+        assert detail["parallel_read_tools"] is False
         assert detail["max_context_tokens"] == 131072
         assert detail["max_output_tokens"] == 8192
         assert detail["tasks"][0]["steps_count"] == 2
@@ -293,6 +297,8 @@ def test_fastapi_tasks_jobs_steps_and_llm_endpoints(tmp_path: Path, monkeypatch:
         assert steps_payload["items"][0]["tool_executions"][0]["tool_name"] == "read_file"
 
         step1_detail = client.get(f"/api/jobs/{job_id}/tasks/{task_folder}/steps/1").json()
+        assert step1_detail["execution_mode"] == "single"
+        assert "batch_duration_ms" in step1_detail
         assert step1_detail["prompt"]["messages"]
         assert step1_detail["memory_before"]["total_raw_turns"] == 0
         assert step1_detail["memory_after"]["total_raw_turns"] > 0
