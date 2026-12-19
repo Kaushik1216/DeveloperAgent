@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import subprocess
@@ -13,7 +14,18 @@ from pathlib import Path
 
 from src.prompt.snapshot import EnvironmentSnapshot
 
+logger = logging.getLogger(__name__)
 _SAFE_GIT_REF_RE = re.compile(r"^[a-zA-Z0-9._/~^-]+$")
+_DEFAULT_GIT_EXCLUDE_RULES = (
+    "__pycache__/",
+    "*.pyc",
+    ".pytest_cache/",
+    "*.egg-info/",
+    ".pdm-build/",
+    "build/",
+    "dist/",
+    ".coverage",
+)
 
 
 @dataclass(frozen=True)
@@ -26,6 +38,9 @@ class DockerConfig:
     memory_limit: str = "4g"
     cpus: str = "2"
     container_workspace: str = "/workspace"
+    network_mode: str = "none"
+    wheels_dir: Path | None = Path("eval-data/dataset/wheels")
+    setup_script_path: Path | None = Path("eval-data/dataset/sandbox/setup.py")
     auto_start_docker_desktop: bool = True
     startup_timeout_s: int = 45
 
@@ -149,26 +164,33 @@ class DockerSandboxManager:
         self.ensure_image()
 
         container_name = f"{name_prefix}_{uuid.uuid4().hex[:10]}"
-        proc = _run_docker(
+        run_args = [
+            "run",
+            "-d",
+            "--rm",
+            "--name",
+            container_name,
+            "--memory",
+            self.config.memory_limit,
+            "--cpus",
+            self.config.cpus,
+        ]
+        if self.config.network_mode:
+            run_args.extend(["--network", self.config.network_mode])
+        if self.config.wheels_dir is not None:
+            wheels_path = Path(self.config.wheels_dir).resolve()
+            if wheels_path.is_dir():
+                run_args.extend(["-v", f"{wheels_path}:/wheels:ro"])
+        run_args.extend(
             [
-                "run",
-                "-d",
-                "--rm",
-                "--name",
-                container_name,
-                "--memory",
-                self.config.memory_limit,
-                "--cpus",
-                self.config.cpus,
                 "-w",
                 self.config.container_workspace,
                 self.config.image,
                 "sleep",
                 "infinity",
-            ],
-            timeout_s=30.0,
-            check=True,
+            ]
         )
+        proc = _run_docker(run_args, timeout_s=30.0, check=True)
         container_id = proc.stdout.strip() or container_name
         return container_id
 
@@ -228,6 +250,119 @@ class DockerSandboxManager:
         if code != 0:
             raise RuntimeError(f"Failed to initialize git workspace in container: {err or out}")
 
+    def setup_container_environment(
+        self,
+        container_id: str,
+        repo_slug: str = "",
+        *,
+        configure_pytest: bool = True,
+        timeout_s: int = 180,
+    ) -> None:
+        """Install offline wheels, editable package, and git exclude rules inside ``container_id``.
+
+        Runs ``eval-data/dataset/sandbox/setup.py`` helpers when available, with ABI-aware
+        per-wheel fallback so one missing transitive wheel (e.g. ``h11``) never blocks all
+        other dependencies. When ``configure_pytest=False`` (agent phase), skips mutating
+        ``pytest.ini`` / ``conftest.py`` so ``git diff`` stays clean.
+        """
+        setup_path = Path(self.config.setup_script_path) if self.config.setup_script_path else None
+        if setup_path is not None and setup_path.is_file():
+            _run_docker(
+                ["cp", str(setup_path.resolve()), f"{container_id}:/tmp/swe_setup.py"],
+                timeout_s=30.0,
+                check=True,
+            )
+            wrapper = (
+                "import importlib.util, pathlib, subprocess, sys\n"
+                "from importlib import metadata\n"
+                "spec = importlib.util.spec_from_file_location('swe_setup', '/tmp/swe_setup.py')\n"
+                "mod = importlib.util.module_from_spec(spec)\n"
+                "spec.loader.exec_module(mod)\n"
+                f"ws = pathlib.Path({self.config.container_workspace!r})\n"
+                "mod.setup_git_exclude(ws)\n"
+                f"extra_excludes = {list(_DEFAULT_GIT_EXCLUDE_RULES)!r}\n"
+                "exc_file = ws / '.git' / 'info' / 'exclude'\n"
+                "if (ws / '.git').is_dir():\n"
+                "    exc_file.parent.mkdir(parents=True, exist_ok=True)\n"
+                "    cur = exc_file.read_text(encoding='utf-8', errors='replace') if exc_file.exists() else ''\n"
+                "    missing = [r for r in extra_excludes if r not in cur.splitlines()]\n"
+                "    if missing:\n"
+                "        with open(exc_file, 'a', encoding='utf-8') as fh:\n"
+                "            fh.write('\\n' + '\\n'.join(missing) + '\\n')\n"
+                "mod.install_editable_package(ws)\n"
+                "wheels_dir = mod.WHEELS_DIR\n"
+                "if wheels_dir.is_dir():\n"
+                "    py_tag = f'cp{sys.version_info.major}{sys.version_info.minor}'\n"
+                "    grouped = {}\n"
+                "    for fn in sorted(p.name for p in wheels_dir.glob('*.whl')):\n"
+                "        info = mod.parse_wheel_filename(fn)\n"
+                "        if info is None:\n"
+                "            continue\n"
+                "        # Skip incompatible CPython ABI wheels (e.g. cp312 on Python 3.13).\n"
+                "        if info['pyver'].startswith('cp') and info['pyver'] != py_tag and 'abi3' not in info['abi']:\n"
+                "            continue\n"
+                "        grouped.setdefault(info['normalized'], []).append(info)\n"
+                "    available = {}\n"
+                "    for norm, cands in grouped.items():\n"
+                "        cands.sort(key=lambda c: (mod.parse_semver_for_sort(c['version']), 1 if 'py3' in c['pyver'] or 'py2.py3' in c['pyver'] else 0, c['filename']), reverse=True)\n"
+                "        available[norm] = cands[0]['filename']\n"
+                "    installed = {mod.normalize_pkg_name(d.metadata['Name']) for d in metadata.distributions() if d.metadata.get('Name')}\n"
+                "    all_deps = []\n"
+                "    pp = ws / 'pyproject.toml'\n"
+                "    if pp.exists():\n"
+                "        all_deps.extend(mod.collect_from_pyproject(pp))\n"
+                "    all_deps.extend(mod.collect_from_requirements_files(ws))\n"
+                "    to_install = []\n"
+                "    seen = set()\n"
+                "    for dep in all_deps:\n"
+                "        norm = mod.normalize_pkg_name(dep)\n"
+                "        if norm in available and norm not in installed and norm not in seen:\n"
+                "            seen.add(norm)\n"
+                "            to_install.append(str(wheels_dir / available[norm]))\n"
+                "    if to_install:\n"
+                "        base = [sys.executable, '-m', 'pip', 'install', '--no-index', f'--find-links={wheels_dir}', '--no-build-isolation']\n"
+                "        res = subprocess.run([*base, *to_install], capture_output=True, text=True, check=False)\n"
+                "        if res.returncode != 0:\n"
+                "            # Fall back to per-wheel install so one missing transitive wheel (e.g. h11) cannot abort all others.\n"
+                "            for whl in to_install:\n"
+                "                r1 = subprocess.run([*base, whl], capture_output=True, text=True, check=False)\n"
+                "                if r1.returncode != 0:\n"
+                "                    r2 = subprocess.run([*base, '--no-deps', whl], capture_output=True, text=True, check=False)\n"
+                "                    if r2.returncode != 0:\n"
+                "                        print(f'WARN: failed to install {whl}: {r2.stderr.strip()[:200]}', file=sys.stderr)\n"
+                "                    else:\n"
+                "                        print(f'NOTICE: installed {pathlib.Path(whl).name} with --no-deps (missing transitive wheel)', file=sys.stderr)\n"
+                f"if {bool(configure_pytest)!r}:\n"
+                f"    mod.execute_fast_path(ws, repo={repo_slug!r})\n"
+            )
+            code, out, err = self.exec_in_container(
+                container_id,
+                "python3 -; status=$?; rm -f /tmp/swe_setup.py; exit $status",
+                timeout_s=timeout_s,
+                input_bytes=wrapper.encode("utf-8"),
+            )
+            if code != 0 or err.strip():
+                logger.warning(
+                    "Container environment setup (code=%s) for %s: %s",
+                    code,
+                    repo_slug,
+                    (err or out).strip()[:500],
+                )
+            return
+
+        # Fallback when dataset setup.py is absent: ensure .git/info/exclude ignores build/cache junk.
+        exclude_lines = "\\n".join(_DEFAULT_GIT_EXCLUDE_RULES)
+        fallback_script = (
+            "if [ -d .git ]; then\n"
+            "  mkdir -p .git/info\n"
+            "  touch .git/info/exclude\n"
+            f"  printf '{exclude_lines}\\n' | while IFS= read -r rule; do\n"
+            "    grep -qxF \"$rule\" .git/info/exclude || printf '%s\\n' \"$rule\" >> .git/info/exclude\n"
+            "  done\n"
+            "fi\n"
+        )
+        self.exec_in_container(container_id, fallback_script, timeout_s=30)
+
     def exec_in_container(
         self,
         container_id: str,
@@ -245,14 +380,16 @@ class DockerSandboxManager:
         if env:
             for k, v in env.items():
                 args.extend(["-e", f"{k}={v}"])
-        args.extend([container_id, "sh", "-c", command])
+        eff_timeout = max(1, int(timeout_s))
+        # Wrap with container-side GNU timeout so orphaned processes are killed when time expires.
+        args.extend([container_id, "timeout", "-k", "5", str(eff_timeout), "sh", "-c", command])
 
         try:
             raw = subprocess.run(
                 ["docker", *args],
                 input=input_bytes,
                 capture_output=True,
-                timeout=float(timeout_s),
+                timeout=float(eff_timeout + 10),
                 check=False,
             )
         except subprocess.TimeoutExpired as exc:
@@ -266,13 +403,13 @@ class DockerSandboxManager:
                 if isinstance(exc.stderr, bytes)
                 else (exc.stderr or "")
             )
-            return 124, partial_out, f"Command timed out after {timeout_s}s. {partial_err}".strip()
+            return 124, partial_out, f"Command timed out after {eff_timeout}s. {partial_err}".strip()
 
-        return (
-            raw.returncode,
-            raw.stdout.decode("utf-8", errors="replace"),
-            raw.stderr.decode("utf-8", errors="replace"),
-        )
+        out_str = raw.stdout.decode("utf-8", errors="replace")
+        err_str = raw.stderr.decode("utf-8", errors="replace")
+        if raw.returncode == 124:
+            err_str = f"Command timed out after {eff_timeout}s. {err_str}".strip()
+        return raw.returncode, out_str, err_str
 
     def capture_git_diff(self, container_id: str) -> str:
         """Capture all modified and newly created files inside the container as a unified diff."""
@@ -304,31 +441,60 @@ class DockerSandboxManager:
         max_depth: int = 2,
         max_entries: int = 80,
     ) -> EnvironmentSnapshot:
-        """Inspect OS, Python version, and repo tree inside the Docker container."""
+        """Inspect OS, Python version, and BFS repo tree inside the Docker container."""
         py_script = (
-            "import json, pathlib, platform, sys; "
-            "ignore = {'.git','.hg','.svn','__pycache__','.pytest_cache','.mypy_cache','.ruff_cache','.tox','.nox','.venv','venv','node_modules','dist','build','.eggs'}; "
-            "root = pathlib.Path('/workspace'); "
-            "lines = []; trunc = False; "
-            "def walk(cur, d, ind):\n"
-            "  global trunc\n"
-            f"  if trunc or d > {max_depth} or not cur.is_dir(): return\n"
-            "  entries = sorted(cur.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))\n"
-            "  for e in entries:\n"
-            "    if e.name in ignore: continue\n"
-            f"    if len(lines) >= {max_entries}: trunc = True; return\n"
-            "    is_d = e.is_dir()\n"
-            "    lines.append(f\"{ind}{e.name}{'/' if is_d else ''}\")\n"
-            f"    if is_d and d < {max_depth}: walk(e, d+1, ind+'  ')\n"
-            "walk(root, 1, '  ')\n"
+            "import json, pathlib, platform, sys\n"
+            "ignore = {'.git','.hg','.svn','__pycache__','.pytest_cache','.mypy_cache','.ruff_cache',"
+            "'.tox','.nox','.venv','venv','node_modules','dist','build','.eggs'}\n"
+            "root = pathlib.Path('/workspace')\n"
+            f"max_depth = {int(max_depth)}\n"
+            f"max_entries = {int(max_entries)}\n"
+            "selected = set()\n"
+            "trunc = False\n"
+            "level_dirs = [root]\n"
+            "for depth in range(1, max_depth + 1):\n"
+            "    next_dirs = []\n"
+            "    for parent in level_dirs:\n"
+            "        try:\n"
+            "            entries = sorted(parent.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))\n"
+            "        except OSError:\n"
+            "            continue\n"
+            "        for e in entries:\n"
+            "            if e.name in ignore:\n"
+            "                continue\n"
+            "            if len(selected) >= max_entries:\n"
+            "                trunc = True\n"
+            "                break\n"
+            "            selected.add(e)\n"
+            "            if e.is_dir() and depth < max_depth:\n"
+            "                next_dirs.append(e)\n"
+            "        if trunc:\n"
+            "            break\n"
+            "    if trunc or not next_dirs:\n"
+            "        break\n"
+            "    level_dirs = next_dirs\n"
+            "lines = []\n"
+            "def render(cur, ind):\n"
+            "    try:\n"
+            "        entries = sorted((p for p in cur.iterdir() if p in selected), key=lambda p: (not p.is_dir(), p.name.lower()))\n"
+            "    except OSError:\n"
+            "        return\n"
+            "    for e in entries:\n"
+            "        is_d = e.is_dir()\n"
+            "        lines.append(f\"{ind}{e.name}{'/' if is_d else ''}\")\n"
+            "        if is_d:\n"
+            "            render(e, ind + '  ')\n"
+            "render(root, '  ')\n"
             "tree = '\\n'.join(lines) if lines else '  (empty)'\n"
-            "if trunc: tree += '\\n  ... (truncated)'\n"
-            "print(json.dumps({'os': f'{platform.system()} {platform.release()}'.strip(), 'py': sys.version.split()[0], 'tree': tree}))"
+            "if trunc:\n"
+            "    tree += f'\\n  ... [truncated at {max_entries} entries]'\n"
+            "print(json.dumps({'os': f'{platform.system()} {platform.release()}'.strip(), 'py': sys.version.split()[0], 'tree': tree}))\n"
         )
-        code, out, _ = self.exec_in_container(
+        code, out, err = self.exec_in_container(
             container_id,
-            f"python3 -c {json.dumps(py_script)}",
+            "python3 -",
             timeout_s=15,
+            input_bytes=py_script.encode("utf-8"),
         )
         if code == 0 and out.strip():
             try:
@@ -339,8 +505,14 @@ class DockerSandboxManager:
                     workspace_name=workspace_name,
                     tree_text=data.get("tree", "  (empty)"),
                 )
-            except json.JSONDecodeError:
-                pass
+            except json.JSONDecodeError as exc:
+                logger.warning("Failed to decode Docker environment snapshot JSON: %s", exc)
+        else:
+            logger.warning(
+                "Docker environment snapshot command failed (code=%s): %s",
+                code,
+                (err or out).strip()[:500],
+            )
 
         return EnvironmentSnapshot(
             os_name="Linux (Docker)",

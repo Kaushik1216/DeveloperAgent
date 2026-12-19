@@ -235,3 +235,34 @@ def test_docker_run_shell_preserves_tail_on_truncation() -> None:
     assert "FAILED test_important_assertion" in res.output
     assert "truncated" in res.output
 
+
+def test_search_code_prioritizes_source_over_docs_and_list_dir_uses_bfs(tmp_path: Path) -> None:
+    (tmp_path / "docs" / "de").mkdir(parents=True)
+    (tmp_path / "docs" / "de" / "guide.md").write_text("TargetSymbol\n" * 5, encoding="utf-8")
+    (tmp_path / "docs" / "en").mkdir(parents=True)
+    (tmp_path / "docs" / "en" / "guide.md").write_text("TargetSymbol\n", encoding="utf-8")
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "core.py").write_text("class TargetSymbol:\n    pass\n", encoding="utf-8")
+
+    sandbox = WorkspaceSandbox(tmp_path)
+    searcher = SearchCodeTool(sandbox, use_ripgrep=False)
+    res = searcher.execute(pattern="TargetSymbol", max_results=2)
+    assert res.success
+    lines = res.output.splitlines()
+    assert lines[0].startswith("pkg/core.py:")
+    assert lines[1].startswith("docs/en/guide.md:")
+
+    # BFS list_dir should preserve top-level siblings even with a tiny entry cap.
+    (tmp_path / "docs_src").mkdir()
+    for i in range(15):
+        (tmp_path / "docs_src" / f"ex_{i:02d}").mkdir()
+    list_res = ListDirTool(sandbox, max_entries=6).execute(path=".", depth=2)
+    assert list_res.success
+    assert "docs/" in list_res.output
+    assert "docs_src/" in list_res.output
+    assert "pkg/" in list_res.output
+
+    reg = create_default_registry(tmp_path, shell_timeout_s=30)
+    shell_tool = reg.get("run_shell")
+    assert shell_tool._max_timeout_s == 60  # type: ignore[attr-defined]
+

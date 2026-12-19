@@ -31,6 +31,7 @@ def create_default_registry(
     Exists as a single composition root wiring one shared sandbox across tools.
     """
     registry = ToolRegistry()
+    max_shell_timeout = max(shell_timeout_s, min(shell_timeout_s * 2, 120))
     if docker_container is not None:
         registry.register(DockerListDirTool(docker_container))
         registry.register(DockerSearchCodeTool(docker_container))
@@ -38,7 +39,13 @@ def create_default_registry(
         registry.register(DockerEditFileTool(docker_container))
         registry.register(DockerWriteFileTool(docker_container))
         if allow_shell:
-            registry.register(DockerRunShellTool(docker_container, default_timeout_s=shell_timeout_s))
+            registry.register(
+                DockerRunShellTool(
+                    docker_container,
+                    default_timeout_s=shell_timeout_s,
+                    max_timeout_s=max_shell_timeout,
+                )
+            )
         return registry
 
     sandbox = WorkspaceSandbox(workspace_root)
@@ -49,5 +56,11 @@ def create_default_registry(
     registry.register(WriteFileTool(sandbox))
     # Omit run_shell when caller requests strict read-only/no-exec mode.
     if allow_shell:
-        registry.register(RunShellTool(sandbox, default_timeout_s=shell_timeout_s))
+        registry.register(
+            RunShellTool(
+                sandbox,
+                default_timeout_s=shell_timeout_s,
+                max_timeout_s=max_shell_timeout,
+            )
+        )
     return registry

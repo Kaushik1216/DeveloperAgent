@@ -123,3 +123,39 @@ def test_prompt_builder_triggers_memory_compaction_on_budget_overflow(tmp_path: 
     assert built.compactions_triggered >= 1
     assert built.estimated_tokens <= built.input_budget
     assert built.within_budget is True
+
+
+def test_prompt_builder_places_working_memory_at_tail_for_kv_cache_stability(tmp_path: Path) -> None:
+    reg = create_default_registry(tmp_path)
+    snap = EnvironmentSnapshotBuilder().build(tmp_path)
+    builder = PromptBuilder(registry=reg, env_snapshot=snap, config=PromptConfig(mode="native"))
+    mem = MemoryManager("Fix bug")
+
+    mem.record_turn(
+        TurnRecord(
+            step_index=1,
+            tool_call_id="c1",
+            tool_name="list_dir",
+            tool_arguments={"path": "."},
+            raw_observation="app.py",
+            tool_success=True,
+        )
+    )
+    b1 = builder.build(task_prompt="Fix bug", memory=mem, step_index=1, max_steps=20)
+    assert "[Working Memory]" in b1.messages[-1]["content"]
+
+    mem.record_turn(
+        TurnRecord(
+            step_index=2,
+            tool_call_id="c2",
+            tool_name="read_file",
+            tool_arguments={"path": "app.py"},
+            raw_observation="1| x = 1",
+            tool_success=True,
+            metadata={"path": "app.py"},
+        )
+    )
+    b2 = builder.build(task_prompt="Fix bug", memory=mem, step_index=2, max_steps=20)
+    # Turn 1 messages (indices 0..3) stay byte-identical even though Working Memory changed.
+    assert b2.messages[:4] == b1.messages[:4]
+    assert "[Working Memory]" in b2.messages[-1]["content"]

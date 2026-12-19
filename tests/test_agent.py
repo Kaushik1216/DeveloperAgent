@@ -409,3 +409,66 @@ def test_react_agent_runs_mixed_batch_sequentially_and_caps_overflow(tmp_path: P
     assert execs[0].success is True
     assert execs[1].success is True and "hello" in execs[1].output
     assert execs[2].success is False and execs[2].loop_decision == "skipped"
+
+
+def test_react_agent_forwards_parallel_tool_calls_flag(tmp_path: Path) -> None:
+    seen_flags: list[bool | None] = []
+
+    class FlagAwareLLM:
+        def chat(
+            self,
+            messages: list[dict[str, Any]],
+            tools: list[dict[str, Any]] | None = None,
+            tool_choice: str = "auto",
+            stop: list[str] | None = None,
+            parallel_tool_calls: bool | None = None,
+        ) -> FakeResponse:
+            seen_flags.append(parallel_tool_calls)
+            return FakeResponse(content="Done.")
+
+    ReactAgent(
+        llm_client=FlagAwareLLM(),
+        registry=create_default_registry(tmp_path),
+        workspace_root=tmp_path,
+        config=AgentConfig(max_steps=3, max_tool_calls_per_step=8),
+    ).run("Hi")
+    ReactAgent(
+        llm_client=FlagAwareLLM(),
+        registry=create_default_registry(tmp_path),
+        workspace_root=tmp_path,
+        config=AgentConfig(max_steps=3, max_tool_calls_per_step=1),
+    ).run("Hi")
+    assert seen_flags == [True, False]
+
+
+def test_react_agent_records_final_answer_and_reasoning_tokens(tmp_path: Path) -> None:
+    import json
+
+    class ReasoningLLM:
+        def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None) -> FakeResponse:
+            return FakeResponse(
+                content="All done.",
+                reasoning_content="Checked carefully.",
+                usage={
+                    "prompt_tokens": 20,
+                    "completion_tokens": 15,
+                    "total_tokens": 35,
+                    "completion_tokens_details": {"reasoning_tokens": 11},
+                },
+            )
+
+    traj_path = tmp_path / "raw_trajectory.jsonl"
+    state = ReactAgent(
+        llm_client=ReasoningLLM(),
+        registry=create_default_registry(tmp_path),
+        workspace_root=tmp_path,
+        config=AgentConfig(max_steps=3),
+    ).run("Finish", trajectory_path=traj_path)
+
+    assert state.status == AgentStatus.COMPLETED
+    assert state.token_totals.reasoning_tokens == 11
+    assert state.token_totals.to_dict()["reasoning_tokens"] == 11
+    rows = [json.loads(line) for line in traj_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(rows) == 1
+    assert rows[0]["assistant_content"] == "All done."
+    assert rows[0]["reasoning_content"] == "Checked carefully."

@@ -12,8 +12,8 @@ class ObservationTruncator:
 
     def __init__(
         self,
-        max_lines: int = 160,
-        max_bytes: int = 12_000,
+        max_lines: int = 260,
+        max_bytes: int = 24_000,
         head_lines_ratio: float = 0.45,
     ) -> None:
         """Validate and store head+tail line/byte caps for single observations.

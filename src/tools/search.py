@@ -190,19 +190,18 @@ class SearchCodeTool(BaseTool):
             return self._search_python(re.compile(pattern), target, glob, cap)
 
         hits: list[str] = []
-        truncated = False
         for line in proc.stdout.splitlines():
             if not line.strip():
                 continue
             normalized = self._normalize_rg_line(line)
             if normalized is None:
                 continue
-            # Enforce max_results cap without losing track of truncation.
-            if len(hits) >= cap:
-                truncated = True
-                break
             hits.append(normalized)
-        return hits, truncated
+        # Prioritize source code over docs/ and English docs over translations when searching repo root.
+        if self._sandbox.relative_path(target) == ".":
+            hits.sort(key=lambda h: self._path_priority(h.split(":", 1)[0]))
+        truncated = len(hits) > cap
+        return hits[:cap], truncated
 
     def _normalize_rg_line(self, line: str) -> str | None:
         """Convert ripgrep's ``path:line:snippet`` output into workspace-relative POSIX form.
@@ -283,7 +282,19 @@ class SearchCodeTool(BaseTool):
                     continue
                 if self._matches_glob(fpath, glob):
                     results.append(fpath)
+        if self._sandbox.relative_path(target) == ".":
+            results.sort(key=lambda p: self._path_priority(self._sandbox.relative_path(p)))
         return results
+
+    @staticmethod
+    def _path_priority(rel_path: str) -> tuple[int, str]:
+        """Prioritize source code over docs/ and English docs over translations."""
+        parts = rel_path.replace("\\", "/").split("/")
+        if parts[0] in {"docs", "docs_src"}:
+            if len(parts) >= 2 and parts[0] == "docs" and parts[1] == "en":
+                return (1, rel_path)
+            return (2, rel_path)
+        return (0, rel_path)
 
     def _matches_glob(self, path: Path, glob: str | None) -> bool:
         """Match filename or workspace-relative path against an optional glob pattern."""

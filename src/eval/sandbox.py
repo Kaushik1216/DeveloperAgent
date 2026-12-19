@@ -229,6 +229,11 @@ class TaskWorkspaceManager:
         container_id = self.docker_manager.start_container(name_prefix="devagent_task")
         try:
             self.docker_manager.copy_snapshot_to_container(container_id, source, task.base_commit)
+            self.docker_manager.setup_container_environment(
+                container_id,
+                task.repo,
+                configure_pytest=False,
+            )
             yield container_id
         finally:
             self.docker_manager.stop_container(container_id)
@@ -366,6 +371,12 @@ class TaskWorkspaceManager:
                         output=msg,
                         error=f"Ground-truth test_patch failed to apply: {msg}",
                     )
+
+            self.docker_manager.setup_container_environment(
+                container_id,
+                task.repo,
+                configure_pytest=True,
+            )
 
             cmd = self._build_scoped_test_command(task.test_patch)
 

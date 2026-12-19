@@ -254,11 +254,45 @@ class MemoryManager:
             return f"- Step {turn.step_index} [{turn.tool_name} {target} -> {status}]: {err}"
 
         extra = ""
-        # Include exit_code for shell commands so test outcomes stay explicit.
-        if turn.tool_name == "run_shell" and isinstance(turn.metadata, dict):
-            code = turn.metadata.get("exit_code")
+        meta = turn.metadata if isinstance(turn.metadata, dict) else {}
+        # Include concise outcome summaries so compacted history preserves what each tool actually found.
+        if turn.tool_name == "run_shell":
+            parts: list[str] = []
+            code = meta.get("exit_code")
             if code is not None:
-                extra = f" (exit_code={code})"
+                parts.append(f"exit_code={code}")
+            body_lines = [
+                ln.strip()
+                for ln in turn.raw_observation.splitlines()
+                if ln.strip() and not ln.strip().startswith("exit_code=")
+            ]
+            if not body_lines:
+                parts.append("empty output")
+            elif len(body_lines) == 1:
+                snippet = body_lines[0][:60] + ("..." if len(body_lines[0]) > 60 else "")
+                parts.append(f"{snippet!r}")
+            else:
+                parts.append(f"{len(body_lines)} lines")
+            if parts:
+                extra = f" ({', '.join(parts)})"
+        elif turn.tool_name == "search_code":
+            matches = meta.get("matches")
+            if matches == 0 or "No matches found" in turn.raw_observation:
+                extra = " (0 matches)"
+            elif isinstance(matches, int):
+                trunc_note = ", truncated" if meta.get("truncated") else ""
+                extra = f" ({matches} matches{trunc_note})"
+        elif turn.tool_name == "read_file":
+            start = meta.get("start_line")
+            end = meta.get("end_line")
+            total = meta.get("total_lines")
+            if start is not None and end is not None and total is not None:
+                extra = f" (lines {start}-{end}/{total})"
+        elif turn.tool_name == "list_dir":
+            count = meta.get("count")
+            if isinstance(count, int):
+                trunc_note = ", truncated" if meta.get("truncated") else ""
+                extra = f" ({count} entries{trunc_note})"
         return f"- Step {turn.step_index} [{turn.tool_name} {target} -> {status}{extra}]"
 
     @staticmethod

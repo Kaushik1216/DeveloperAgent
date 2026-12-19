@@ -79,40 +79,56 @@ class ListDirTool(BaseTool):
             )
 
         clamped_depth = max(1, min(int(depth), 5))
-        lines: list[str] = []
+        selected: set[Path] = set()
         truncated = False
+        level_dirs: list[Path] = [target]
 
-        def _walk(current: Path, current_depth: int, prefix: str) -> None:
-            """Recursively emit sorted tree lines until max depth or entry cap."""
-            nonlocal truncated
-            # Stop descending once entry budget is exhausted or depth exceeds limit.
-            if truncated or current_depth > clamped_depth:
-                return
+        # Collect entries level-by-level (BFS) so large subtrees never hide sibling entries.
+        for depth_i in range(1, clamped_depth + 1):
+            next_dirs: list[Path] = []
+            for current in level_dirs:
+                try:
+                    children = sorted(
+                        current.iterdir(),
+                        key=lambda p: (not p.is_dir(), p.name.lower()),
+                    )
+                except OSError:
+                    continue
+                for child in children:
+                    if self._sandbox.is_ignored(child):
+                        continue
+                    if len(selected) >= self._max_entries:
+                        truncated = True
+                        break
+                    selected.add(child)
+                    if child.is_dir() and depth_i < clamped_depth:
+                        next_dirs.append(child)
+                if truncated:
+                    break
+            if truncated or not next_dirs:
+                break
+            level_dirs = next_dirs
+
+        lines: list[str] = []
+
+        def _render(current: Path, prefix: str) -> None:
+            """Render BFS-selected entries in standard indented hierarchy order."""
             try:
                 children = sorted(
-                    current.iterdir(),
+                    (p for p in current.iterdir() if p in selected),
                     key=lambda p: (not p.is_dir(), p.name.lower()),
                 )
             except OSError as exc:
                 lines.append(f"{prefix}[unreadable: {exc}]")
                 return
-
             for child in children:
-                # Skip VCS, cache, and virtualenv dirs to keep output high-signal.
-                if self._sandbox.is_ignored(child):
-                    continue
-                # Stop collecting entries once max_entries is reached and flag truncation.
-                if len(lines) >= self._max_entries:
-                    truncated = True
-                    return
                 is_dir = child.is_dir()
                 suffix = "/" if is_dir else ""
                 lines.append(f"{prefix}{child.name}{suffix}")
-                # Recurse into subdirectories when remaining depth allows.
-                if is_dir and current_depth < clamped_depth:
-                    _walk(child, current_depth + 1, prefix + "  ")
+                if is_dir:
+                    _render(child, prefix + "  ")
 
-        _walk(target, 1, "")
+        _render(target, "")
         rel_root = self._sandbox.relative_path(target)
         header = f"Directory: {rel_root} (depth={clamped_depth})"
         body = "\n".join(lines) if lines else "(empty directory)"
@@ -166,8 +182,8 @@ class ReadFileTool(BaseTool):
     def __init__(
         self,
         sandbox: WorkspaceSandbox,
-        max_lines: int = 250,
-        max_bytes: int = 24_000,
+        max_lines: int = 220,
+        max_bytes: int = 20_000,
     ) -> None:
         """Configure sandbox and per-call line/byte output caps for read_file."""
         self._sandbox = sandbox

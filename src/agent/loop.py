@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -90,6 +91,11 @@ class ReactAgent:
         self.loop_detector = LoopDetector(self.config.loop_guard)
         self.on_step = on_step
         self.trace_sink = trace_sink
+        # Detect whether the injected LLM client accepts optional parallel_tool_calls without breaking mocks.
+        sig_params = inspect.signature(self.llm_client.chat).parameters
+        self._supports_parallel_tool_calls = "parallel_tool_calls" in sig_params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
+        )
 
         # Reuse injected PromptBuilder (e.g. custom TokenEstimator) or build default from repo snapshot.
         if prompt_builder is not None:
@@ -241,9 +247,12 @@ class ReactAgent:
         """
         current = built
         max_overflow_retries = 4
+        chat_kwargs: dict[str, Any] = {}
+        if self._supports_parallel_tool_calls and current.tools:
+            chat_kwargs["parallel_tool_calls"] = self.config.max_tool_calls_per_step > 1
         for attempt in range(max_overflow_retries + 1):
             try:
-                resp = self.llm_client.chat(messages=current.messages, tools=current.tools)
+                resp = self.llm_client.chat(messages=current.messages, tools=current.tools, **chat_kwargs)
                 return resp, current, None
             except Exception as exc:
                 # Compact progressively across multiple rounds if one halving step still overflows.
@@ -285,6 +294,15 @@ class ReactAgent:
 
         # Final answer completes the run cleanly without executing any further tools.
         if parsed.kind == ActionKind.FINAL_ANSWER:
+            mem.record_turn(
+                TurnRecord(
+                    step_index=state.step_index,
+                    assistant_content=parsed.final_answer,
+                    reasoning_content=response.reasoning_content,
+                    tool_name=None,
+                    tool_success=True,
+                )
+            )
             step = StepRecord(
                 step_index=state.step_index,
                 action_kind=ActionKind.FINAL_ANSWER.value,

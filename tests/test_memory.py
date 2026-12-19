@@ -207,3 +207,71 @@ def test_memory_keeps_multi_tool_step_atomic_during_compaction() -> None:
     snap = mem.build_snapshot()
     assert snap.compacted_turn_count == 2
     assert [t.step_index for t in snap.active_turns] == [2, 2]
+
+
+def test_memory_compacted_history_preserves_outcome_summaries() -> None:
+    from src.tools.filesystem import ReadFileTool
+
+    # Default truncator caps must be >= ReadFileTool caps so reads aren't silently gutted mid-file.
+    default_cfg = MemoryConfig()
+    assert default_cfg.max_observation_lines >= 220
+    assert default_cfg.max_observation_bytes >= 20_000
+    assert default_cfg.rolling_window_turns >= 60
+
+    mem = MemoryManager("Task", config=MemoryConfig(rolling_window_turns=1, min_rolling_turns=1))
+    mem.record_turn(
+        TurnRecord(
+            step_index=1,
+            tool_name="run_shell",
+            tool_arguments={"command": "find . -name '*.rs'"},
+            raw_observation="exit_code=0",
+            tool_success=True,
+            metadata={"exit_code": 0},
+        )
+    )
+    mem.record_turn(
+        TurnRecord(
+            step_index=2,
+            tool_name="search_code",
+            tool_arguments={"pattern": "rust", "path": "."},
+            raw_observation="No matches found for /rust/ in '.'.",
+            tool_success=True,
+            metadata={"matches": 0, "truncated": False},
+        )
+    )
+    mem.record_turn(
+        TurnRecord(
+            step_index=3,
+            tool_name="read_file",
+            tool_arguments={"path": "app.py", "start_line": 10, "end_line": 40},
+            raw_observation="10| x = 1",
+            tool_success=True,
+            metadata={"path": "app.py", "start_line": 10, "end_line": 40, "total_lines": 100},
+        )
+    )
+    mem.record_turn(
+        TurnRecord(
+            step_index=4,
+            tool_name="list_dir",
+            tool_arguments={"path": "."},
+            raw_observation="app.py",
+            tool_success=True,
+            metadata={"count": 12, "truncated": True},
+        )
+    )
+    mem.record_turn(
+        TurnRecord(
+            step_index=5,
+            tool_name="edit_file",
+            tool_arguments={"path": "app.py"},
+            raw_observation="Edited 'app.py'.",
+            tool_success=True,
+            metadata={"path": "app.py", "modified": True},
+        )
+    )
+    snap = mem.build_snapshot()
+    assert "empty output" in snap.working_memory_text
+    assert "0 matches" in snap.working_memory_text
+    assert "lines 10-40/100" in snap.working_memory_text
+    assert "12 entries, truncated" in snap.working_memory_text
+    assert ReadFileTool.__init__.__defaults__ is not None

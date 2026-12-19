@@ -26,13 +26,14 @@ class TokenTotals:
 
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    reasoning_tokens: int = 0
     total_tokens: int = 0
     total_latency_ms: float = 0.0
     ttft_ms_samples: list[float] = field(default_factory=list)
 
     def add_turn(
         self,
-        usage: dict[str, int] | None,
+        usage: dict[str, Any] | None,
         latency_ms: float,
         ttft_ms: float | None = None,
     ) -> None:
@@ -43,9 +44,12 @@ class TokenTotals:
         u = usage or {}
         prompt = int(u.get("prompt_tokens", 0) or 0)
         completion = int(u.get("completion_tokens", 0) or 0)
+        details = u.get("completion_tokens_details") or {}
+        reasoning = int(details.get("reasoning_tokens", 0) or 0) if isinstance(details, dict) else 0
         total = int(u.get("total_tokens", prompt + completion) or 0)
         self.prompt_tokens += prompt
         self.completion_tokens += completion
+        self.reasoning_tokens += reasoning
         self.total_tokens += total
         self.total_latency_ms += float(latency_ms)
         # Only record TTFT when streaming/response produced a valid first-token timestamp.
@@ -65,6 +69,7 @@ class TokenTotals:
         return {
             "prompt_tokens": self.prompt_tokens,
             "completion_tokens": self.completion_tokens,
+            "reasoning_tokens": self.reasoning_tokens,
             "total_tokens": self.total_tokens,
             "total_latency_ms": round(self.total_latency_ms, 2),
             "avg_ttft_ms": round(self.avg_ttft_ms, 2) if self.avg_ttft_ms is not None else None,
@@ -76,6 +81,7 @@ class TokenTotals:
         return cls(
             prompt_tokens=int(data.get("prompt_tokens", 0)),
             completion_tokens=int(data.get("completion_tokens", 0)),
+            reasoning_tokens=int(data.get("reasoning_tokens", 0)),
             total_tokens=int(data.get("total_tokens", 0)),
             total_latency_ms=float(data.get("total_latency_ms", 0.0)),
         )

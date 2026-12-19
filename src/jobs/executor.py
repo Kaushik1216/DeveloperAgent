@@ -497,20 +497,29 @@ class JobManager:
             self.store.save_patch(manifest.job_id, task_rec.task_folder, task_rec.generated_patch)
 
         if manifest.verify_tests:
+            from src.tools.formatting import cap_head_tail_output
+
             verification = ws_mgr.verify_patch(eval_task, task_rec.generated_patch)
+            capped_out, _ = cap_head_tail_output(
+                verification.output,
+                4000,
+                label="pytest output",
+            )
             task_rec.verification = {
                 "passed": verification.passed,
                 "patch_applied": verification.patch_applied,
                 "test_patch_applied": verification.test_patch_applied,
                 "exit_code": verification.exit_code,
                 "error": verification.error,
-                "output": verification.output[-4000:],
+                "output": capped_out,
             }
 
         self._apply_agent_state(manifest.job_id, task_rec, state)
         if task_rec.verification is not None:
             passed = bool(task_rec.verification["passed"])
             task_rec.status = TaskRunStatus.COMPLETED if passed else TaskRunStatus.FAILED
+            if not passed and not task_rec.failure_reason:
+                task_rec.failure_reason = task_rec.verification.get("error") or "Verification failed."
             self.store.save_task(manifest.job_id, task_rec)
             self.event_bus.publish(manifest.job_id, "task_status", task_rec.to_dict())
             return passed

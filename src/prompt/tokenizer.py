@@ -26,8 +26,8 @@ class CharHeuristicTokenEstimator:
 
     def __init__(
         self,
-        chars_per_token: float = 2.7,
-        safety_multiplier: float = 1.15,
+        chars_per_token: float = 3.5,
+        safety_multiplier: float = 1.10,
         per_message_overhead: int = 8,
     ) -> None:
         """Configure conservative character-to-token heuristics without external tokenizers.

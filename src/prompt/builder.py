@@ -168,7 +168,13 @@ class PromptBuilder:
             },
         ]
 
-        # Emit Layer 3 Working Memory as role='user' so templates rejecting mid-chat system roles work.
+        # Layer 4: Active Trajectory (Tier 2 Rolling Turn Buffer, grouped by step_index).
+        # Placed before mutable Working Memory so prior turns keep a byte-stable KV-cache prefix.
+        for group in self._group_turns_by_step(snapshot.active_turns):
+            messages.extend(self._format_turn_group_messages(group))
+
+        # Emit Layer 3 Working Memory as role='user' at the tail so mutating facts/summaries
+        # never invalidate the KV cache for earlier active trajectory messages.
         if snapshot.total_raw_turns > 0:
             messages.append(
                 {
@@ -176,10 +182,6 @@ class PromptBuilder:
                     "content": f"[Working Memory]\n{snapshot.working_memory_text}",
                 }
             )
-
-        # Layer 4: Active Trajectory (Tier 2 Rolling Turn Buffer, grouped by step_index).
-        for group in self._group_turns_by_step(snapshot.active_turns):
-            messages.extend(self._format_turn_group_messages(group))
 
         # Inject Layer 5 epilogue warning only near max_steps so the agent wraps up cleanly.
         remaining = max_steps - step_index

@@ -163,7 +163,7 @@ class RemoteLLMService:
             llm_mode=cfg.llm_mode,
             llm_base_url=cfg.llm_base_url,
             tunnel_managed=False if is_openai_compat else self._tunnel is not None,
-            tunnel_running=False if is_openai_compat else (tunnel_running or port_open),
+            tunnel_running=False if is_openai_compat else port_open,
             tunnel_url=tunnel_url,
             local_port_open=port_open,
             llm_reachable=llm_reachable,
@@ -232,12 +232,17 @@ class RemoteLLMService:
                 action="start_tunnel",
                 message="REMOTE_SSH_HOST and REMOTE_SSH_USER must be configured first.",
             )
+        bind_host = os.getenv("TUNNEL_BIND_HOST", "127.0.0.1")
         if self._tunnel is not None and self._tunnel.is_running():
-            return RemoteControlResult(
-                ok=True,
-                action="start_tunnel",
-                message=f"SSH tunnel already active at {self._tunnel.base_url}",
-            )
+            if is_port_open(bind_host, cfg.tunnel_local_port, timeout_s=0.3):
+                return RemoteControlResult(
+                    ok=True,
+                    action="start_tunnel",
+                    message=f"SSH tunnel already active at {self._tunnel.base_url}",
+                )
+            # Clean up a stuck ssh.exe process whose forwarded local port stopped accepting TCP.
+            self._tunnel.stop()
+            self._tunnel = None
 
         t_cfg = TunnelConfig(
             remote_host=cfg.remote_ssh_host,

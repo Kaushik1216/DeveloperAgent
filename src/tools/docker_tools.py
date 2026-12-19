@@ -82,6 +82,7 @@ class DockerCLIExecutor:
         timeout_s: float = 30.0,
     ) -> tuple[int | None, str, str, bool]:
         """Execute ``sh -c command`` non-interactively inside the container."""
+        eff_timeout = max(1, int(timeout_s))
         args = [
             "docker",
             "exec",
@@ -98,6 +99,10 @@ class DockerCLIExecutor:
             "-e",
             "PYTHONUNBUFFERED=1",
             self.container_id,
+            "timeout",
+            "-k",
+            "5",
+            str(eff_timeout),
             "sh",
             "-c",
             command,
@@ -107,7 +112,7 @@ class DockerCLIExecutor:
                 args,
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
-                timeout=timeout_s,
+                timeout=float(eff_timeout + 10),
                 check=False,
             )
         except subprocess.TimeoutExpired as exc:
@@ -115,12 +120,11 @@ class DockerCLIExecutor:
             partial_err = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else ""
             return None, partial_out, partial_err, True
 
-        return (
-            raw.returncode,
-            raw.stdout.decode("utf-8", errors="replace"),
-            raw.stderr.decode("utf-8", errors="replace"),
-            False,
-        )
+        stdout = raw.stdout.decode("utf-8", errors="replace")
+        stderr = raw.stderr.decode("utf-8", errors="replace")
+        if raw.returncode == 124:
+            return None, stdout, stderr, True
+        return raw.returncode, stdout, stderr, False
 
 
 _IGNORE_LITERAL = repr(sorted(DEFAULT_IGNORE_DIRS))
@@ -180,28 +184,43 @@ try:
         sys.exit(0)
     clamped_depth = max(1, min(int(req['depth']), 5))
     max_entries = int(req['max_entries'])
-    lines = []
+    selected = set()
     truncated = False
-    def walk(cur, d, prefix):
-        global truncated
-        if truncated or d > clamped_depth:
-            return
+    level_dirs = [target]
+    for depth_i in range(1, clamped_depth + 1):
+        next_dirs = []
+        for cur in level_dirs:
+            try:
+                children = sorted(cur.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+            except OSError:
+                continue
+            for child in children:
+                if child.name in IGNORE:
+                    continue
+                if len(selected) >= max_entries:
+                    truncated = True
+                    break
+                selected.add(child)
+                if child.is_dir() and depth_i < clamped_depth:
+                    next_dirs.append(child)
+            if truncated:
+                break
+        if truncated or not next_dirs:
+            break
+        level_dirs = next_dirs
+    lines = []
+    def render(cur, prefix):
         try:
-            children = sorted(cur.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+            children = sorted((p for p in cur.iterdir() if p in selected), key=lambda p: (not p.is_dir(), p.name.lower()))
         except OSError as exc:
             lines.append(f"{prefix}[unreadable: {exc}]")
             return
         for child in children:
-            if child.name in IGNORE:
-                continue
-            if len(lines) >= max_entries:
-                truncated = True
-                return
             is_d = child.is_dir()
             lines.append(f"{prefix}{child.name}{'/' if is_d else ''}")
-            if is_d and d < clamped_depth:
-                walk(child, d + 1, prefix + '  ')
-    walk(target, 1, '')
+            if is_d:
+                render(child, prefix + '  ')
+    render(target, '')
     body = '\\n'.join(lines) if lines else '(empty directory)'
     if truncated:
         body += f"\\n... [truncated after {max_entries} entries]"
@@ -224,8 +243,8 @@ class DockerReadFileTool(BaseTool):
     def __init__(
         self,
         container_id: str,
-        max_lines: int = 250,
-        max_bytes: int = 24_000,
+        max_lines: int = 220,
+        max_bytes: int = 20_000,
         *,
         executor: ContainerExecutor | None = None,
     ) -> None:
@@ -530,14 +549,27 @@ try:
     if target.is_file():
         scan_file(target)
     else:
+        rel_target = rel(target)
+        def path_priority(rel_p):
+            # Prioritize source code over docs/, and English docs over translations.
+            parts = rel_p.split('/')
+            if parts[0] in {'docs', 'docs_src'}:
+                if len(parts) >= 2 and parts[0] == 'docs' and parts[1] == 'en':
+                    return (1, rel_p)
+                return (2, rel_p)
+            return (0, rel_p)
+        candidates = []
         for dirpath, dirnames, filenames in os.walk(target):
             dirnames[:] = sorted(d for d in dirnames if d not in IGNORE)
             for fn in sorted(filenames):
-                if truncated:
-                    break
-                scan_file(pathlib.Path(dirpath) / fn)
+                fp = pathlib.Path(dirpath) / fn
+                candidates.append((path_priority(rel(fp)), fp))
+        if rel_target == '.':
+            candidates.sort(key=lambda item: item[0])
+        for _, fp in candidates:
             if truncated:
                 break
+            scan_file(fp)
     if not hits:
         emit(True, output=f"No matches found for /{req['pattern']}/ in '{rel(target)}'.", metadata={'matches': 0, 'truncated': False})
     else:

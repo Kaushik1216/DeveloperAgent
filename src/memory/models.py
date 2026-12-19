@@ -20,10 +20,10 @@ class MemoryConfig:
         max_pinned_failures: Maximum recent failure snippets retained in Tier 1.
     """
 
-    rolling_window_turns: int = 24
+    rolling_window_turns: int = 60
     min_rolling_turns: int = 2
-    max_observation_lines: int = 160
-    max_observation_bytes: int = 12_000
+    max_observation_lines: int = 260
+    max_observation_bytes: int = 24_000
     head_lines_ratio: float = 0.45
     evict_stale_reads: bool = True
     max_pinned_failures: int = 5
