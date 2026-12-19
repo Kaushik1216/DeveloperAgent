@@ -563,3 +563,70 @@ def test_verification_gate_blocks_premature_finish_until_existing_tests_pass(
     assert "without running a passing test/check" in gate_msgs[0]
     assert "test_tmp.py" in gate_msgs[0]
     assert "only passed newly created or inline test(s)" in gate_msgs[1]
+
+
+def test_full_repo_test_suite_hook_catches_regression_and_lets_agent_self_correct(
+    tmp_path: Path,
+) -> None:
+    import sys
+
+    (tmp_path / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_calc.py").write_text(
+        "from calc import add\n\ndef test_add():\n    assert add(2, 3) == 5\n",
+        encoding="utf-8",
+    )
+    # Pre-existing unrelated baseline failure must NOT block completion.
+    (tmp_path / "tests" / "test_legacy_fail.py").write_text(
+        "def test_old_broken():\n    assert False\n",
+        encoding="utf-8",
+    )
+
+    actions = [
+        # Step 1: introduce a regression (a - b instead of a + b).
+        FakeResponse(
+            tool_calls=[
+                FakeToolCall("c1", "edit_file", "{}", {"path": "calc.py", "old_str": "return a + b", "new_str": "return a - b"})
+            ]
+        ),
+        # Step 2: try to finish with broken code -> full-suite hook catches test_add regression!
+        FakeResponse(content="Done!"),
+        # Step 3: agent self-corrects calc.py after reading failure feedback.
+        FakeResponse(
+            tool_calls=[
+                FakeToolCall("c2", "edit_file", "{}", {"path": "calc.py", "old_str": "return a - b", "new_str": "return a + b"})
+            ]
+        ),
+        # Step 4: conclude again -> full-suite hook re-runs, 0 new regressions -> COMPLETED!
+        FakeResponse(content="Fixed the regression and verified."),
+    ]
+    idx = 0
+
+    class SelfCorrectLLM:
+        def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None) -> FakeResponse:
+            nonlocal idx
+            resp = actions[min(idx, len(actions) - 1)]
+            idx += 1
+            return resp
+
+    full_cmd = f'"{sys.executable}" -B -m pytest -q --tb=line --no-header --continue-on-collection-errors'
+    state = ReactAgent(
+        llm_client=SelfCorrectLLM(),
+        registry=create_default_registry(tmp_path),
+        workspace_root=tmp_path,
+        config=AgentConfig(
+            max_steps=10,
+            run_full_test_suite_on_finish=True,
+            max_full_suite_retries=3,
+            full_test_command=full_cmd,
+            full_test_timeout_s=30,
+        ),
+    ).run("Update calc.py")
+
+    assert state.status == AgentStatus.COMPLETED
+    suite_steps = [s for s in state.steps if s.action_kind == "full_test_suite"]
+    assert len(suite_steps) == 1
+    assert "tests/test_calc.py::test_add" in suite_steps[0].observation
+    # Pre-existing legacy failure must NOT be flagged as a new regression.
+    assert "test_old_broken" not in suite_steps[0].observation
+    assert "return a + b" in (tmp_path / "calc.py").read_text(encoding="utf-8")

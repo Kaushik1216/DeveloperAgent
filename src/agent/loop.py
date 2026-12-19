@@ -54,6 +54,10 @@ class AgentConfig:
     parallel_read_tools: bool = True
     require_verification_before_finish: bool = False
     max_verification_nudges: int = 3
+    run_full_test_suite_on_finish: bool = False
+    max_full_suite_retries: int = 3
+    full_test_command: str | None = None
+    full_test_timeout_s: int = 120
     loop_guard: LoopGuardConfig = field(default_factory=LoopGuardConfig)
     memory: MemoryConfig = field(default_factory=MemoryConfig)
     prompt: PromptConfig = field(default_factory=PromptConfig)
@@ -61,8 +65,51 @@ class AgentConfig:
 
 _TEST_CMD_RE = re.compile(r"\b(?:pytest|unittest|tox|nox|python3?)\b", re.IGNORECASE)
 _PYTEST_OR_RUNNER_RE = re.compile(r"\b(?:pytest|unittest|tox|nox)\b", re.IGNORECASE)
+_PYTEST_SUMMARY_LINE_RE = re.compile(r"^(FAILED|ERROR)\s+(\S+)", re.MULTILINE)
+_PYTEST_COUNT_LINE_RE = re.compile(r"\b(?:\d+\s+(?:passed|failed|error|errors|skipped|xfailed))\b", re.IGNORECASE)
 _RM_CMD_RE = re.compile(r"\brm\s+(?:-[a-zA-Z]+\s+)*(.+)")
 _PY_REMOVE_RE = re.compile(r"(?:os\.remove|os\.unlink)\(\s*['\"]([^'\"]+)['\"]\s*\)")
+
+
+def _extract_pytest_failures(output: str) -> set[str]:
+    """Extract unique failing/erroring pytest node IDs from ``short test summary info``."""
+    marker = "short test summary info"
+    section = output.split(marker, 1)[1] if marker in output else output
+    return {f"{m.group(1)} {m.group(2)}" for m in _PYTEST_SUMMARY_LINE_RE.finditer(section)}
+
+
+def _extract_pytest_counts_line(output: str) -> str:
+    """Return the final pytest counts summary line (e.g. '30 failed, 2531 passed ...')."""
+    for line in reversed(output.splitlines()):
+        stripped = line.strip().strip("=").strip()
+        if stripped and _PYTEST_COUNT_LINE_RE.search(stripped):
+            return stripped
+    return ""
+
+
+def _build_regression_excerpt(output: str, regressions: list[str], *, max_chars: int = 4500) -> str:
+    """Extract concise failure details matching ``regressions`` plus pytest summary tail."""
+    lines = output.splitlines()
+    picked: list[str] = []
+    reg_nodes = [r.split(" ", 1)[1] if " " in r else r for r in regressions[:25]]
+    reg_files = [n.split("::", 1)[0] for n in reg_nodes]
+    for ln in lines:
+        if any(node in ln for node in reg_nodes) or any(f in ln for f in reg_files):
+            picked.append(ln)
+            if len(picked) >= 60:
+                break
+    parts: list[str] = []
+    if regressions:
+        shown = "\n".join(f"  - {r}" for r in regressions[:40])
+        more = f"\n  ... (+{len(regressions) - 40} more)" if len(regressions) > 40 else ""
+        parts.append(f"New regressions ({len(regressions)}):\n{shown}{more}")
+    if picked:
+        parts.append("Matching failure lines:\n" + "\n".join(picked))
+    counts = _extract_pytest_counts_line(output)
+    if counts:
+        parts.append(f"Summary: {counts}")
+    body = "\n\n".join(parts) if parts else output[-max_chars:]
+    return body[:max_chars]
 
 
 def _norm_rel_path(raw: str) -> str:
@@ -218,6 +265,11 @@ class ReactAgent:
         self._created_files: set[str] = set()
         self._created_scratch_files: set[str] = set()
         self._verification_nudges_used = 0
+        self._baseline_captured = False
+        self._baseline_failed_tests: set[str] = set()
+        self._baseline_summary: str = ""
+        self._full_suite_retries_used = 0
+        self._last_full_suite_pass_step = 0
         # Detect whether the injected LLM client accepts optional parallel_tool_calls without breaking mocks.
         sig_params = inspect.signature(self.llm_client.chat).parameters
         self._supports_parallel_tool_calls = "parallel_tool_calls" in sig_params or any(
@@ -259,6 +311,11 @@ class ReactAgent:
         self._created_files = set()
         self._created_scratch_files = set()
         self._verification_nudges_used = 0
+        self._baseline_captured = False
+        self._baseline_failed_tests = set()
+        self._baseline_summary = ""
+        self._full_suite_retries_used = 0
+        self._last_full_suite_pass_step = 0
         state = AgentState(
             task_id=task_id,
             user_prompt=task_prompt,
@@ -346,12 +403,22 @@ class ReactAgent:
             # Emit full step observability snapshot when sink is configured.
             if active_sink is not None and mem_before is not None:
                 mem_after = self._capture_memory_trace(mem)
+                if state.status == AgentStatus.STALLED:
+                    emitted_kind = "stall"
+                elif parsed.kind == ActionKind.FINAL_ANSWER and state.status == AgentStatus.RUNNING:
+                    emitted_kind = (
+                        "full_test_suite"
+                        if any(t.tool_name == "full_test_suite" for t in tool_traces)
+                        else "verification_gate"
+                    )
+                else:
+                    emitted_kind = parsed.kind.value
                 active_sink.emit_step(
                     StepTraceEvent(
                         job_id=job_id,
                         task_id=task_id,
                         step_index=state.step_index,
-                        action_kind=parsed.kind.value if state.status != AgentStatus.STALLED else "stall",
+                        action_kind=emitted_kind,
                         status=state.status.value,
                         execution_mode=execution_mode,
                         batch_duration_ms=batch_duration_ms,
@@ -459,6 +526,40 @@ class ReactAgent:
                 state.steps.append(step)
                 self._emit_step(step)
                 return tool_traces, "single", 0.0
+
+            # Explicit post-task full-repository regression test suite with self-correction loop.
+            suite_trace, suite_feedback = self._maybe_run_full_suite_gate(state)
+            if suite_trace is not None:
+                tool_traces.append(suite_trace)
+            if suite_feedback is not None:
+                self._full_suite_retries_used += 1
+                mem.record_turn(
+                    TurnRecord(
+                        step_index=state.step_index,
+                        assistant_content=parsed.final_answer,
+                        reasoning_content=response.reasoning_content,
+                        raw_observation=suite_feedback,
+                        tool_success=False,
+                        is_parse_feedback=True,
+                    )
+                )
+                step = StepRecord(
+                    step_index=state.step_index,
+                    action_kind="full_test_suite",
+                    assistant_content=parsed.final_answer,
+                    reasoning_content=response.reasoning_content,
+                    observation=suite_feedback,
+                    tool_success=False,
+                    parse_error=suite_feedback[:300],
+                    estimated_prompt_tokens=estimated_prompt_tokens,
+                    prompt_tokens=prompt_tok,
+                    completion_tokens=comp_tok,
+                    latency_ms=response.latency_ms,
+                    ttft_ms=response.ttft_ms,
+                )
+                state.steps.append(step)
+                self._emit_step(step)
+                return tool_traces, "single", suite_trace.duration_ms if suite_trace else 0.0
 
             mem.record_turn(
                 TurnRecord(
@@ -601,6 +702,15 @@ class ReactAgent:
         else:
             results = []
             for call, _ in guarded_calls:
+                # Snapshot unmodified baseline test failures right before the first repo edit.
+                if (
+                    self.config.run_full_test_suite_on_finish
+                    and not self._baseline_captured
+                    and call.name in {"edit_file", "write_file"}
+                ):
+                    target_arg = call.arguments.get("path") if isinstance(call.arguments, dict) else None
+                    if isinstance(target_arg, str) and not _is_root_scratch_test_file(target_arg):
+                        self._capture_baseline_test_suite()
                 res = self.registry.dispatch(call.name, call.arguments)
                 # Reset loop history only for the edited file and shell commands so unrelated repeat reads stay guarded.
                 if res.success and call.name in {"edit_file", "write_file"}:
@@ -843,6 +953,154 @@ class ReactAgent:
             "Run relevant existing repository tests via pytest in run_shell, fix any failures "
             "until they pass, remove any temporary scratch scripts, and only then provide your final answer."
         )
+
+    def _resolve_full_test_command(self) -> str:
+        """Return the configured full-repository pytest command."""
+        if self.config.full_test_command:
+            return self.config.full_test_command
+        return (
+            "python3 -B -m pytest -q --tb=line --no-header --continue-on-collection-errors "
+            '--ignore=tests/benchmarks -o addopts=""'
+        )
+
+    def _exec_full_suite_command(self) -> tuple[int | None, str, bool, float]:
+        """Run the full-repository test suite via ``run_shell`` respecting ``full_test_timeout_s``."""
+        shell_tool = self.registry.get("run_shell")
+        if shell_tool is None:
+            return None, "run_shell tool unavailable.", False, 0.0
+        cmd = self._resolve_full_test_command()
+        timeout_s = max(10, int(self.config.full_test_timeout_s))
+        t0 = time.perf_counter()
+        # Use container executor directly when present so harness timeout isn't capped to LLM shell_timeout_s.
+        executor = getattr(shell_tool, "_executor", None)
+        if executor is not None and callable(getattr(executor, "exec_shell", None)):
+            rc, out, err, timed_out = executor.exec_shell(cmd, timeout_s=float(timeout_s))
+            duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            combined = "\n".join(p for p in ((out or "").strip(), (err or "").strip()) if p)
+            return rc, combined, bool(timed_out), duration_ms
+
+        # Local workspace fallback via RunShellTool with temporary timeout override.
+        orig_max = getattr(shell_tool, "_max_timeout_s", None)
+        if orig_max is not None and orig_max < timeout_s:
+            setattr(shell_tool, "_max_timeout_s", timeout_s)
+        try:
+            res = shell_tool.execute(command=cmd, timeout_s=timeout_s)
+        finally:
+            if orig_max is not None and orig_max < timeout_s:
+                setattr(shell_tool, "_max_timeout_s", orig_max)
+        duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        meta = res.metadata if isinstance(res.metadata, dict) else {}
+        rc = meta.get("exit_code")
+        timed_out = bool(meta.get("timed_out", False))
+        return rc, res.output or (res.error or ""), timed_out, duration_ms
+
+    def _capture_baseline_test_suite(self) -> None:
+        """Record pre-existing failing/erroring test node IDs before the agent modifies code."""
+        self._baseline_captured = True
+        if self.registry.get("run_shell") is None:
+            return
+        rc, output, timed_out, _ = self._exec_full_suite_command()
+        if timed_out or rc is None:
+            self._baseline_failed_tests = set()
+            self._baseline_summary = "baseline timed out"
+            return
+        self._baseline_failed_tests = _extract_pytest_failures(output)
+        self._baseline_summary = _extract_pytest_counts_line(output) or f"exit_code={rc}"
+
+    def _maybe_run_full_suite_gate(
+        self,
+        state: AgentState,
+    ) -> tuple[ToolExecutionTrace | None, str | None]:
+        """Execute full-repo tests on task completion and return feedback if regressions exist."""
+        if not self.config.run_full_test_suite_on_finish:
+            return None, None
+        if self._last_edit_step == 0:
+            return None, None
+        if self._last_full_suite_pass_step >= self._last_edit_step:
+            return None, None
+        if self._full_suite_retries_used >= self.config.max_full_suite_retries:
+            return None, None
+        if (state.max_steps - state.step_index) <= 1:
+            return None, None
+        if self.registry.get("run_shell") is None:
+            return None, None
+
+        cmd = self._resolve_full_test_command()
+        rc, output, timed_out, duration_ms = self._exec_full_suite_command()
+        counts = _extract_pytest_counts_line(output) or f"exit_code={rc}"
+
+        # Exit code 5 means no tests collected; treat as passing (nothing to regress).
+        if not timed_out and rc in (0, 5):
+            self._last_full_suite_pass_step = state.step_index
+            trace = ToolExecutionTrace(
+                tool_name="full_test_suite",
+                tool_call_id=f"full_suite_step_{state.step_index}",
+                arguments={"command": cmd},
+                success=True,
+                output=f"PASS ({counts})",
+                metadata={"exit_code": rc, "regressions": 0, "baseline": self._baseline_summary},
+                duration_ms=duration_ms,
+                loop_decision="ok",
+            )
+            return trace, None
+
+        current_failures = _extract_pytest_failures(output)
+        regressions = sorted(current_failures - self._baseline_failed_tests)
+        crashed = timed_out or (rc not in (0, 1, 5) and not current_failures)
+
+        if not crashed and not regressions and self._baseline_captured:
+            # All failures match pre-existing baseline failures; zero regressions introduced.
+            self._last_full_suite_pass_step = state.step_index
+            trace = ToolExecutionTrace(
+                tool_name="full_test_suite",
+                tool_call_id=f"full_suite_step_{state.step_index}",
+                arguments={"command": cmd},
+                success=True,
+                output=f"PASS — 0 new regressions ({counts}; baseline: {self._baseline_summary})",
+                metadata={
+                    "exit_code": rc,
+                    "regressions": 0,
+                    "baseline_failures": len(self._baseline_failed_tests),
+                },
+                duration_ms=duration_ms,
+                loop_decision="ok",
+            )
+            return trace, None
+
+        attempt = self._full_suite_retries_used + 1
+        max_attempts = self.config.max_full_suite_retries
+        if timed_out:
+            detail = f"Command timed out after {self.config.full_test_timeout_s}s.\n{output[-2500:]}"
+        elif crashed:
+            detail = f"Test runner crashed (exit_code={rc}).\n{output[-3500:]}"
+        else:
+            detail = _build_regression_excerpt(output, regressions)
+
+        trace = ToolExecutionTrace(
+            tool_name="full_test_suite",
+            tool_call_id=f"full_suite_step_{state.step_index}",
+            arguments={"command": cmd},
+            success=False,
+            output=detail,
+            error=f"Full-repository test suite failed (exit_code={rc}, regressions={len(regressions)})",
+            metadata={
+                "exit_code": rc,
+                "regressions": len(regressions),
+                "timed_out": timed_out,
+                "attempt": attempt,
+            },
+            duration_ms=duration_ms,
+            loop_decision="ok",
+        )
+        feedback = (
+            f"[Auto Full-Repository Test Suite FAILED — attempt {attempt}/{max_attempts}, exit_code={rc}]\n"
+            f"Command: {cmd}\n\n"
+            f"{detail}\n\n"
+            "Fix the root cause of the failing test(s) above in the source code "
+            "(do NOT delete, skip, or weaken existing tests to make them pass), "
+            "then conclude again so the full repository test suite can be re-verified."
+        )
+        return trace, feedback
 
     def _emit_step(self, step: StepRecord) -> None:
         """Forward completed StepRecord to optional live telemetry callback."""

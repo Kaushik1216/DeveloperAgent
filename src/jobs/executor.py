@@ -377,6 +377,8 @@ class JobManager:
         self,
         manifest: JobManifest,
         llm_client: LLMClientProtocol,
+        *,
+        use_docker: bool = True,
     ) -> AgentConfig:
         """Resolve per-job token, temperature, thinking, and prompt overrides onto ``AgentConfig``."""
         prompt_mode = "text_react" if manifest.mode == "text_react" else "native"
@@ -401,12 +403,25 @@ class JobManager:
             if manifest.enable_thinking is not None and hasattr(llm_cfg, "enable_thinking"):
                 llm_cfg.enable_thinking = manifest.enable_thinking
 
+        import sys
+
+        full_test_cmd = (
+            'python3 -B -m pytest -q --tb=line --no-header --continue-on-collection-errors '
+            '--ignore=tests/benchmarks -o addopts=""'
+            if use_docker
+            else f'"{sys.executable}" -B -m pytest -q --tb=line --no-header --continue-on-collection-errors '
+            '--ignore=tests/benchmarks -o addopts=""'
+        )
         return AgentConfig(
             max_steps=manifest.max_steps,
             max_tool_calls_per_step=max(1, min(int(manifest.max_tool_calls_per_step), 16)),
             parallel_read_tools=bool(manifest.parallel_read_tools),
             require_verification_before_finish=True,
             max_verification_nudges=3,
+            run_full_test_suite_on_finish=True,
+            max_full_suite_retries=3,
+            full_test_command=full_test_cmd,
+            full_test_timeout_s=120,
             prompt=PromptConfig(
                 mode=prompt_mode,
                 max_context_tokens=max_ctx,
@@ -565,7 +580,11 @@ class JobManager:
         disk_sink = DiskStepTraceSink(tdir)
         live_sink = EventBusStepSink(self.event_bus, manifest.job_id)
         composite_sink = CompositeTraceSink([disk_sink, live_sink])
-        agent_cfg = self._build_agent_config(manifest, llm_client)
+        agent_cfg = self._build_agent_config(
+            manifest,
+            llm_client,
+            use_docker=not bool(task_input.workspace_path),
+        )
 
         try:
             if task_input.workspace_path:
