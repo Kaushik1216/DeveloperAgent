@@ -792,3 +792,28 @@ def test_workspace_validation_patch_download_and_job_rerun_endpoints(
                 break
             time.sleep(0.05)
 
+
+def test_atomic_write_text_retries_permission_error_and_cleans_tmp(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import os as _os
+    from src.jobs.storage import atomic_write_text
+
+    target = tmp_path / "job.json"
+    target.write_text('{"status":"QUEUED"}', encoding="utf-8")
+    real_replace = _os.replace
+    attempts = 0
+
+    def flaky_replace(src: Any, dst: Any) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            raise PermissionError("simulated OneDrive lock")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(_os, "replace", flaky_replace)
+    atomic_write_text(target, '{"status":"RUNNING"}\n')
+    assert attempts == 3
+    assert target.read_text(encoding="utf-8") == '{"status":"RUNNING"}\n'
+    assert not list(tmp_path.glob("*.tmp"))
+

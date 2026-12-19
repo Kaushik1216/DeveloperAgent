@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import queue
 import threading
 from pathlib import Path
@@ -39,12 +38,11 @@ class DiskStepTraceSink:
 
     def emit_step(self, event: StepTraceEvent) -> None:
         """Atomically write ``event`` as formatted JSON into ``step_XXXX.json``."""
+        from src.jobs.storage import atomic_write_text
+
         target = self.step_path(event.step_index)
-        tmp_path = target.with_suffix(".json.tmp")
         payload = json.dumps(event.to_dict(), indent=2, ensure_ascii=False)
-        tmp_path.write_text(payload + "\n", encoding="utf-8")
-        # Atomic rename prevents FastAPI readers from observing half-written JSON files.
-        os.replace(tmp_path, target)
+        atomic_write_text(target, payload + "\n")
 
 
 class LiveEventBus:

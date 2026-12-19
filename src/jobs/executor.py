@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import subprocess
 import threading
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Protocol
+
+logger = logging.getLogger(__name__)
 
 from src.agent.loop import AgentConfig, LLMClientProtocol, ReactAgent
 from src.agent.state import AgentStatus
@@ -188,8 +191,18 @@ class JobManager:
         self.store.create_job_layout(manifest)
         with self._state_lock:
             self._cancel_events[manifest.job_id] = threading.Event()
-        self._executor.submit(self._run_job, manifest.job_id, task_inputs)
+        fut = self._executor.submit(self._run_job, manifest.job_id, task_inputs)
+        fut.add_done_callback(lambda f, jid=manifest.job_id: self._log_worker_failure(jid, f))
         return manifest
+
+    @staticmethod
+    def _log_worker_failure(job_id: str, future: Future[None]) -> None:
+        """Log any uncaught exception raised inside a background job worker thread."""
+        if future.cancelled():
+            return
+        exc = future.exception()
+        if exc is not None:
+            logger.exception("Background worker crashed for job '%s'", job_id, exc_info=exc)
 
     def rerun_job(self, job_id: str, *, failed_only: bool = False) -> JobManifest | None:
         """Clone an existing job's settings and tasks (or only failed tasks) into a new job."""

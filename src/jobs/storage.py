@@ -6,12 +6,59 @@ import json
 import os
 import re
 import shutil
+import threading
+import time
+import uuid
 from pathlib import Path
 from typing import Any
 
 from .models import JobManifest, TaskRunRecord
 
 _SAFE_SEGMENT_RE = re.compile(r"[^a-zA-Z0-9._-]+")
+_WINDOWS_RETRYABLE_WINERRORS = {5, 32}
+
+
+def atomic_write_text(
+    target: Path,
+    content: str,
+    *,
+    newline: str | None = None,
+    max_attempts: int = 10,
+) -> None:
+    """Atomically write ``content`` to ``target`` with retries for Windows/OneDrive locks.
+
+    Uses a unique temp filename per write so concurrent writers never collide on ``*.tmp``,
+    and retries ``os.replace`` on transient ``WinError 5``/``32`` locking conflicts.
+    """
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.parent / f".{target.name}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        with tmp.open("w", encoding="utf-8", newline=newline) as fh:
+            fh.write(content)
+        delay = 0.02
+        for attempt in range(max_attempts):
+            try:
+                os.replace(tmp, target)
+                return
+            except PermissionError:
+                if attempt == max_attempts - 1:
+                    break
+                time.sleep(delay)
+                delay = min(delay * 2, 0.25)
+            except OSError as exc:
+                if getattr(exc, "winerror", None) not in _WINDOWS_RETRYABLE_WINERRORS or attempt == max_attempts - 1:
+                    raise
+                time.sleep(delay)
+                delay = min(delay * 2, 0.25)
+        # Last-resort direct write avoids killing a live worker on persistent OneDrive locks.
+        with target.open("w", encoding="utf-8", newline=newline) as fh:
+            fh.write(content)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
 
 def sanitize_segment(raw: str) -> str:
@@ -87,10 +134,7 @@ class JobDiskStore:
         if normalized and not normalized.endswith("\n"):
             normalized += "\n"
         target = tdir / "patch.diff"
-        tmp = target.with_suffix(".diff.tmp")
-        with tmp.open("w", encoding="utf-8", newline="\n") as fh:
-            fh.write(normalized)
-        os.replace(tmp, target)
+        atomic_write_text(target, normalized, newline="\n")
         return target
 
     def load_job(self, job_id: str) -> JobManifest | None:
@@ -152,7 +196,5 @@ class JobDiskStore:
 
     @staticmethod
     def _atomic_write_json(target: Path, payload: dict[str, Any]) -> None:
-        """Write JSON to a temp file and atomically replace ``target``."""
-        tmp = target.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        os.replace(tmp, target)
+        """Write JSON to a unique temp file and atomically replace ``target``."""
+        atomic_write_text(target, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
