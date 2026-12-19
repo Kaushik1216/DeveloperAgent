@@ -345,7 +345,10 @@ export const ObservabilityView: React.FC<ObservabilityViewProps> = ({
           ) : (
             <div className="task-list-scroll">
               {filteredSteps.map((s) => {
-                const primaryTool = s.tool_executions[0]?.tool_name;
+                const uniqueTools = Array.from(new Set(s.tool_executions.map((t) => t.tool_name)));
+                const toolSummary = uniqueTools.length > 0 ? uniqueTools.join(", ") : s.action_kind;
+                const callCount = s.tool_executions.length;
+                const execMode = s.execution_mode ?? (callCount > 1 ? "sequential" : "single");
                 const isSel = currentStep?.step_index === s.step_index;
                 return (
                   <div
@@ -356,14 +359,36 @@ export const ObservabilityView: React.FC<ObservabilityViewProps> = ({
                       setSelectedStepIdx(s.step_index);
                     }}
                   >
-                    <div>
-                      <div className="row-gap">
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <div className="row-gap" style={{ flexWrap: "wrap" }}>
                         <span className="mono" style={{ fontWeight: 700, color: "var(--accent)" }}>
                           step_{String(s.step_index).padStart(4, "0")}.json
                         </span>
+                        {callCount > 1 && (
+                          <span
+                            className="nav-pill mono"
+                            style={{
+                              fontSize: "0.68rem",
+                              padding: "0.1rem 0.42rem",
+                              color: execMode === "parallel" ? "var(--emerald)" : "var(--amber)",
+                            }}
+                          >
+                            {callCount} tools &middot; {execMode}
+                          </span>
+                        )}
                       </div>
-                      <div className="mono" style={{ fontSize: "0.75rem", color: "var(--text-muted)" }}>
-                        {primaryTool || s.action_kind} &middot; {Math.round(s.llm_response.latency_ms)}ms
+                      <div
+                        className="mono"
+                        style={{
+                          fontSize: "0.75rem",
+                          color: "var(--text-muted)",
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                        title={toolSummary}
+                      >
+                        {toolSummary} &middot; {Math.round(s.llm_response.latency_ms)}ms
                       </div>
                     </div>
                     <StatusBadge
@@ -413,6 +438,23 @@ export const ObservabilityView: React.FC<ObservabilityViewProps> = ({
                     Next &rarr;
                   </button>
                   <StatusBadge status={currentStep.status} />
+                  {currentStep.tool_executions.length > 1 && (
+                    <span
+                      className="nav-pill mono"
+                      style={{
+                        color:
+                          currentStep.execution_mode === "parallel"
+                            ? "var(--emerald)"
+                            : "var(--amber)",
+                      }}
+                    >
+                      {currentStep.tool_executions.length} tools &middot;{" "}
+                      {currentStep.execution_mode || "sequential"}
+                      {currentStep.batch_duration_ms
+                        ? ` (${Math.round(currentStep.batch_duration_ms)}ms wall)`
+                        : ""}
+                    </span>
+                  )}
                 </div>
                 <div className="row-gap">
                   <span className="nav-pill">
@@ -462,50 +504,90 @@ export const ObservabilityView: React.FC<ObservabilityViewProps> = ({
                       No tool calls executed on this step (action_kind: {currentStep.action_kind}).
                     </div>
                   ) : (
-                    currentStep.tool_executions.map((tx, idx) => (
-                      <div key={`${tx.tool_call_id}-${idx}`} className="glass-subcard">
-                        <div className="row-between">
-                          <div className="row-gap">
-                            <span className="mono" style={{ fontWeight: 700, color: "var(--accent)" }}>
-                              {tx.tool_name}
+                    <>
+                      {currentStep.tool_executions.length > 1 && (
+                        <div className="glass-subcard row-between" style={{ padding: "0.55rem 0.85rem" }}>
+                          <div className="row-gap" style={{ flexWrap: "wrap", fontSize: "0.82rem" }}>
+                            <strong>Batch Summary:</strong>
+                            <span className="nav-pill mono">
+                              {currentStep.tool_executions.filter((t) => t.success).length}/
+                              {currentStep.tool_executions.length} succeeded
                             </span>
-                            <StatusBadge status={tx.success ? "OK" : "ERROR"} />
-                            <span className="nav-pill">guard: {tx.loop_decision}</span>
-                            <span className="nav-pill">{tx.duration_ms.toFixed(1)} ms</span>
+                            <span
+                              className="nav-pill mono"
+                              style={{
+                                color:
+                                  currentStep.execution_mode === "parallel"
+                                    ? "var(--emerald)"
+                                    : "var(--amber)",
+                              }}
+                            >
+                              mode: {currentStep.execution_mode || "sequential"}
+                            </span>
+                            {currentStep.batch_duration_ms !== undefined &&
+                              currentStep.batch_duration_ms > 0 && (
+                                <span className="nav-pill mono">
+                                  wall: {currentStep.batch_duration_ms.toFixed(1)} ms
+                                </span>
+                              )}
+                            <span className="nav-pill mono">
+                              sum:{" "}
+                              {currentStep.tool_executions
+                                .reduce((acc, t) => acc + t.duration_ms, 0)
+                                .toFixed(1)}{" "}
+                              ms
+                            </span>
                           </div>
-                          <span className="mono" style={{ fontSize: "0.74rem", color: "var(--text-muted)" }}>
-                            {tx.tool_call_id}
-                          </span>
                         </div>
-                        {tx.loop_nudge && (
-                          <div style={{ marginTop: "0.5rem", fontSize: "0.8rem", color: "var(--amber)" }}>
-                            {tx.loop_nudge}
-                          </div>
-                        )}
-                        <div style={{ marginTop: "0.6rem" }}>
+                      )}
+                      {currentStep.tool_executions.map((tx, idx) => (
+                        <div key={`${tx.tool_call_id}-${idx}`} className="glass-subcard">
                           <div className="row-between">
-                            <span className="field-label" style={{ marginBottom: 0 }}>Arguments</span>
-                            <CopyButton text={JSON.stringify(tx.arguments, null, 2)} />
+                            <div className="row-gap">
+                              {currentStep.tool_executions.length > 1 && (
+                                <span className="badge badge-run mono">#{idx + 1}</span>
+                              )}
+                              <span className="mono" style={{ fontWeight: 700, color: "var(--accent)" }}>
+                                {tx.tool_name}
+                              </span>
+                              <StatusBadge status={tx.success ? "OK" : "ERROR"} />
+                              <span className="nav-pill">guard: {tx.loop_decision}</span>
+                              <span className="nav-pill">{tx.duration_ms.toFixed(1)} ms</span>
+                            </div>
+                            <span className="mono" style={{ fontSize: "0.74rem", color: "var(--text-muted)" }}>
+                              {tx.tool_call_id}
+                            </span>
                           </div>
-                          <pre className="code-block">{JSON.stringify(tx.arguments, null, 2)}</pre>
-                        </div>
-                        {tx.error && (
+                          {tx.loop_nudge && (
+                            <div style={{ marginTop: "0.5rem", fontSize: "0.8rem", color: "var(--amber)" }}>
+                              {tx.loop_nudge}
+                            </div>
+                          )}
                           <div style={{ marginTop: "0.6rem" }}>
-                            <span className="field-label" style={{ color: "var(--rose)" }}>
-                              Error
-                            </span>
-                            <pre className="code-block">{tx.error}</pre>
+                            <div className="row-between">
+                              <span className="field-label" style={{ marginBottom: 0 }}>Arguments</span>
+                              <CopyButton text={JSON.stringify(tx.arguments, null, 2)} />
+                            </div>
+                            <pre className="code-block">{JSON.stringify(tx.arguments, null, 2)}</pre>
                           </div>
-                        )}
-                        <div style={{ marginTop: "0.6rem" }}>
-                          <div className="row-between">
-                            <span className="field-label" style={{ marginBottom: 0 }}>Tool Output</span>
-                            <CopyButton text={tx.output || ""} />
+                          {tx.error && (
+                            <div style={{ marginTop: "0.6rem" }}>
+                              <span className="field-label" style={{ color: "var(--rose)" }}>
+                                Error
+                              </span>
+                              <pre className="code-block">{tx.error}</pre>
+                            </div>
+                          )}
+                          <div style={{ marginTop: "0.6rem" }}>
+                            <div className="row-between">
+                              <span className="field-label" style={{ marginBottom: 0 }}>Tool Output</span>
+                              <CopyButton text={tx.output || ""} />
+                            </div>
+                            <pre className="code-block">{tx.output || "(empty)"}</pre>
                           </div>
-                          <pre className="code-block">{tx.output || "(empty)"}</pre>
                         </div>
-                      </div>
-                    ))
+                      ))}
+                    </>
                   )}
                 </div>
               )}
@@ -513,20 +595,34 @@ export const ObservabilityView: React.FC<ObservabilityViewProps> = ({
               {tab === "prompt" && (
                 <div style={{ display: "flex", flexDirection: "column", gap: "0.7rem" }}>
                   {currentStep.prompt.messages.map((msg, i) => {
+                    const toolCallsArr = Array.isArray(msg.tool_calls)
+                      ? (msg.tool_calls as Array<Record<string, unknown>>)
+                      : [];
+                    const rawContent = typeof msg.content === "string" ? msg.content : "";
                     const text =
-                      typeof msg.content === "string" && msg.content
-                        ? msg.content
+                      rawContent && toolCallsArr.length === 0
+                        ? rawContent
                         : JSON.stringify(msg, null, 2);
                     const isLong = text.length > 600 && i < 2;
                     const isOpen = expandedMsgs[i] ?? !isLong;
                     return (
                       <div key={i} className="glass-subcard">
                         <div className="row-between">
-                          <div className="row-gap">
+                          <div className="row-gap" style={{ flexWrap: "wrap" }}>
                             <span className="badge badge-run">{String(msg.role ?? "unknown")}</span>
                             {typeof msg.name === "string" && (
                               <span className="mono" style={{ fontSize: "0.76rem", color: "var(--text-muted)" }}>
                                 tool: {msg.name}
+                              </span>
+                            )}
+                            {typeof msg.tool_call_id === "string" && (
+                              <span className="mono" style={{ fontSize: "0.72rem", color: "var(--text-muted)" }}>
+                                id: {msg.tool_call_id}
+                              </span>
+                            )}
+                            {toolCallsArr.length > 0 && (
+                              <span className="nav-pill mono" style={{ fontSize: "0.72rem", color: "var(--accent)" }}>
+                                {toolCallsArr.length} tool_call{toolCallsArr.length === 1 ? "" : "s"}
                               </span>
                             )}
                             <span className="mono" style={{ fontSize: "0.72rem", color: "var(--text-muted)" }}>
@@ -548,7 +644,33 @@ export const ObservabilityView: React.FC<ObservabilityViewProps> = ({
                             <CopyButton text={text} />
                           </div>
                         </div>
-                        {isOpen ? (
+                        {toolCallsArr.length > 0 ? (
+                          <div style={{ marginTop: "0.5rem", display: "flex", flexDirection: "column", gap: "0.45rem" }}>
+                            {rawContent && (
+                              <pre className="code-block">{rawContent}</pre>
+                            )}
+                            {toolCallsArr.map((tc, tci) => {
+                              const fn = (tc.function ?? {}) as Record<string, unknown>;
+                              return (
+                                <div key={String(tc.id ?? tci)} style={{ paddingLeft: "0.6rem", borderLeft: "2px solid var(--accent)" }}>
+                                  <div className="row-gap" style={{ fontSize: "0.76rem" }}>
+                                    <span className="mono" style={{ fontWeight: 700, color: "var(--accent)" }}>
+                                      {String(fn.name ?? "tool")}
+                                    </span>
+                                    {typeof tc.id === "string" && (
+                                      <span className="mono" style={{ color: "var(--text-muted)" }}>
+                                        ({tc.id})
+                                      </span>
+                                    )}
+                                  </div>
+                                  <pre className="code-block" style={{ marginTop: "0.25rem", maxHeight: "140px" }}>
+                                    {String(fn.arguments ?? "{}")}
+                                  </pre>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        ) : isOpen ? (
                           <pre className="code-block">{text}</pre>
                         ) : (
                           <pre className="code-block" style={{ maxHeight: "90px", opacity: 0.75 }}>
@@ -610,7 +732,8 @@ export const ObservabilityView: React.FC<ObservabilityViewProps> = ({
                   </div>
                   <div className="glass-subcard">
                     <span className="field-label">
-                      Tier 2 Active Rolling Buffer After Step ({currentStep.memory_after.active_turns.length} turns)
+                      Tier 2 Active Rolling Buffer After Step ({currentStep.memory_after.active_turns.length} tool turns across{" "}
+                      {new Set(currentStep.memory_after.active_turns.map((t) => t.step_index)).size} step(s))
                     </span>
                     <pre className="code-block">
                       {JSON.stringify(currentStep.memory_after.active_turns, null, 2)}

@@ -24,6 +24,8 @@ export interface CreateJobPayload {
   tasks: TaskSelectionItem[];
   max_steps: number;
   mode: "native" | "text_react";
+  max_tool_calls_per_step?: number;
+  parallel_read_tools?: boolean;
   max_context_tokens?: number | null;
   max_output_tokens?: number | null;
   temperature?: number | null;
@@ -84,6 +86,8 @@ export interface JobManifest {
   finished_at: string | null;
   max_steps: number;
   mode: string;
+  max_tool_calls_per_step?: number;
+  parallel_read_tools?: boolean;
   max_context_tokens?: number | null;
   max_output_tokens?: number | null;
   temperature?: number | null;
@@ -157,6 +161,8 @@ export interface StepTraceEvent {
   timestamp_utc: string;
   action_kind: string;
   status: string;
+  execution_mode?: "single" | "parallel" | "sequential" | string;
+  batch_duration_ms?: number;
   parse_error: string | null;
   token_totals: Record<string, unknown>;
   prompt: PromptTrace;

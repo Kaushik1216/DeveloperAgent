@@ -59,6 +59,8 @@ export const TaskLauncherView: React.FC<TaskLauncherViewProps> = ({
   const [jobName, setJobName] = useState("");
   const [maxSteps, setMaxSteps] = useState(25);
   const [mode, setMode] = useState<"native" | "text_react">("native");
+  const [maxToolCallsPerStep, setMaxToolCallsPerStep] = useState(8);
+  const [parallelReadTools, setParallelReadTools] = useState(true);
   const [maxContextTokens, setMaxContextTokens] = useState<number | null>(null);
   const [maxOutputTokens, setMaxOutputTokens] = useState<number | null>(null);
   const [showAdvanced, setShowAdvanced] = useState(false);
@@ -182,6 +184,8 @@ export const TaskLauncherView: React.FC<TaskLauncherViewProps> = ({
         tasks: allTasks,
         max_steps: maxSteps,
         mode,
+        max_tool_calls_per_step: maxToolCallsPerStep,
+        parallel_read_tools: parallelReadTools,
         max_context_tokens: maxContextTokens,
         max_output_tokens: maxOutputTokens,
         temperature: parsedTemp,
@@ -520,6 +524,50 @@ export const TaskLauncherView: React.FC<TaskLauncherViewProps> = ({
                     <option value="native">native (tools[])</option>
                     <option value="text_react">text_react (&lt;tool_call&gt;)</option>
                   </select>
+                </div>
+              </div>
+
+              <div className="form-grid">
+                <div>
+                  <label className="field-label">
+                    Max Tools / Step{" "}
+                    <span className="mono" style={{ color: "var(--accent)", fontWeight: 500 }}>
+                      ({maxToolCallsPerStep === 1 ? "single-tool" : `up to ${maxToolCallsPerStep}`})
+                    </span>
+                  </label>
+                  <div className="row-gap" style={{ marginBottom: "0.4rem" }}>
+                    {[1, 4, 8, 12].map((n) => (
+                      <button
+                        key={n}
+                        type="button"
+                        className={`pill-btn ${maxToolCallsPerStep === n ? "active" : ""}`}
+                        onClick={() => setMaxToolCallsPerStep(n)}
+                      >
+                        {n}
+                      </button>
+                    ))}
+                  </div>
+                  <input
+                    type="number"
+                    min={1}
+                    max={16}
+                    className="input-glass mono"
+                    value={maxToolCallsPerStep}
+                    onChange={(e) =>
+                      setMaxToolCallsPerStep(Math.max(1, Math.min(16, Number(e.target.value) || 1)))
+                    }
+                  />
+                </div>
+                <div style={{ display: "flex", alignItems: "flex-end", paddingBottom: "0.45rem" }}>
+                  <label className="row-gap" style={{ fontSize: "0.84rem", cursor: "pointer" }}>
+                    <input
+                      type="checkbox"
+                      checked={parallelReadTools}
+                      disabled={maxToolCallsPerStep <= 1}
+                      onChange={(e) => setParallelReadTools(e.target.checked)}
+                    />
+                    <span>Run multiple read-only tools in parallel</span>
+                  </label>
                 </div>
               </div>
 
