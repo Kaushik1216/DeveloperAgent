@@ -1,5 +1,5 @@
 import React from "react";
-import type { LLMConfigDTO, LLMMode } from "../../types/api";
+import type { LLMConfigDTO, LLMMode, RemoteModelPreset } from "../../types/api";
 import { renderActionResult, renderBtnLabel, type ActionState } from "./shared";
 
 const OPENAI_COMPAT_PRESETS: Array<{
@@ -26,6 +26,8 @@ interface LLMConfigFormProps {
   isBusy: boolean;
   showApiKey: boolean;
   saveState: ActionState;
+  modelPresets?: RemoteModelPreset[];
+  onSelectModelPreset?: (modelId: string) => void;
   onToggleShowApiKey: () => void;
   onChange: (next: LLMConfigDTO) => void;
   onReset: () => void;
@@ -39,6 +41,8 @@ export const LLMConfigForm: React.FC<LLMConfigFormProps> = ({
   isBusy,
   showApiKey,
   saveState,
+  modelPresets = [],
+  onSelectModelPreset,
   onToggleShowApiKey,
   onChange,
   onReset,
@@ -130,6 +134,33 @@ export const LLMConfigForm: React.FC<LLMConfigFormProps> = ({
         </div>
         <div>
           <label className="field-label">Model ID (LLM_MODEL)</label>
+          {activeMode === "remote_vllm" && modelPresets.length > 0 && (
+            <div className="row-gap" style={{ marginBottom: "0.45rem" }}>
+              {modelPresets.map((preset) => (
+                <button
+                  key={preset.model_id}
+                  type="button"
+                  className={`pill-btn ${config.llm_model === preset.model_id ? "active" : ""}`}
+                  title={`Script: ${preset.script}`}
+                  onClick={() => {
+                    if (onSelectModelPreset) {
+                      onSelectModelPreset(preset.model_id);
+                    } else {
+                      onChange({
+                        ...config,
+                        llm_model: preset.model_id,
+                        vllm_served_model_name: preset.model_id,
+                        vllm_tmux_session: preset.tmux_session,
+                        remote_model_path: preset.model_path,
+                      });
+                    }
+                  }}
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+          )}
           <input
             className="input-glass mono"
             placeholder={
@@ -138,7 +169,15 @@ export const LLMConfigForm: React.FC<LLMConfigFormProps> = ({
                 : "gemma-4-31b-it-qat-w4a16-ct"
             }
             value={config.llm_model}
-            onChange={(e) => onChange({ ...config, llm_model: e.target.value })}
+            onChange={(e) =>
+              onChange({
+                ...config,
+                llm_model: e.target.value,
+                ...(activeMode === "remote_vllm"
+                  ? { vllm_served_model_name: e.target.value }
+                  : {}),
+              })
+            }
           />
         </div>
         <div>

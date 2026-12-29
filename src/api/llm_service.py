@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 import subprocess
 import threading
 import time
@@ -19,6 +20,7 @@ from .schemas import (
     LLMStatusResponse,
     ModelLoadingProgress,
     RemoteControlResult,
+    RemoteModelPreset,
 )
 from .vllm_log_parser import (
     format_log_tail as _format_log_tail,
@@ -27,6 +29,29 @@ from .vllm_log_parser import (
 )
 
 CommandRunner = Callable[[list[str], float], subprocess.CompletedProcess[str]]
+
+REMOTE_MODEL_PRESETS: tuple[RemoteModelPreset, ...] = (
+    RemoteModelPreset(
+        model_id="gemma-4-31b-it-qat-w4a16-ct",
+        label="Gemma 4 31B QAT (W4A16)",
+        script="scripts/start_vllm_31b.sh",
+        model_path="/bhallukah/b23029/b21145/models/google-gemma-4-31B-it-qat-w4a16-ct",
+        tmux_session="vllm_gemma4_31b",
+        default_max_model_len=32768,
+        context_options=[16384, 32768, 65536, 131072],
+    ),
+    RemoteModelPreset(
+        model_id="qwen4-35b-a3b-awq-w4a16",
+        label="Qwen 4 35B-A3B AWQ (W4A16)",
+        script="scripts/start_vllm_qwen4.sh",
+        model_path="/bhallukah/b23029/b21145/models/Qwen4-35B-A3B-AWQ-W4A16",
+        tmux_session="vllm_qwen4_35b",
+        default_max_model_len=65536,
+        context_options=[16384, 32768, 65536, 131072, 262144],
+    ),
+)
+
+_PRESETS_BY_ID: dict[str, RemoteModelPreset] = {p.model_id: p for p in REMOTE_MODEL_PRESETS}
 
 
 class EndpointHealthProbe(Protocol):
@@ -104,6 +129,10 @@ class RemoteLLMService:
         if self._tunnel is not None:
             self._tunnel.stop()
             self._tunnel = None
+
+    def list_remote_model_presets(self) -> list[RemoteModelPreset]:
+        """Return known remote vLLM model profiles mapped to server launch scripts."""
+        return [preset.model_copy(deep=True) for preset in REMOTE_MODEL_PRESETS]
 
     def get_config(self) -> LLMConfigDTO:
         """Load current ``.env`` and environment settings into ``LLMConfigDTO``."""
@@ -284,8 +313,13 @@ class RemoteLLMService:
             message="Managed SSH tunnel stopped.",
         )
 
-    def start_remote_vllm(self, gpu_id: str | None = None) -> RemoteControlResult:
-        """Start remote vLLM inside tmux via ``scripts/start_vllm_31b.sh`` over SSH."""
+    def start_remote_vllm(
+        self,
+        gpu_id: str | None = None,
+        model_id: str | None = None,
+        max_model_len: int | None = None,
+    ) -> RemoteControlResult:
+        """Start remote vLLM inside tmux using the script matching the selected model ID."""
         cfg = self.get_config()
         if not cfg.remote_ssh_host or not cfg.remote_ssh_user or not cfg.remote_project_dir:
             return RemoteControlResult(
@@ -293,20 +327,63 @@ class RemoteLLMService:
                 action="start_remote_vllm",
                 message="REMOTE_SSH_HOST, REMOTE_SSH_USER, and REMOTE_PROJECT_DIR must be configured.",
             )
+
+        selected_model = (model_id or cfg.vllm_served_model_name or cfg.llm_model).strip()
+        profile = _PRESETS_BY_ID.get(selected_model)
+        effective_max_len = int(max_model_len) if max_model_len is not None else int(cfg.vllm_max_model_len)
+
+        if profile is not None:
+            script = profile.script
+            served_name = profile.model_id
+            model_path = profile.model_path
+            tmux_session = profile.tmux_session
+        else:
+            script = "scripts/start_vllm_31b.sh"
+            served_name = selected_model
+            model_path = cfg.remote_model_path
+            tmux_session = cfg.vllm_tmux_session
+
+        # Persist explicit UI overrides (or profile alignment) so probes, stops, and jobs stay in sync.
+        if model_id is not None or max_model_len is not None:
+            updates: dict[str, object] = {
+                "vllm_max_model_len": effective_max_len,
+            }
+            if max_model_len is not None:
+                updates["llm_max_context_tokens"] = effective_max_len
+            if model_id is not None:
+                updates["llm_model"] = served_name
+                updates["vllm_served_model_name"] = served_name
+                updates["vllm_tmux_session"] = tmux_session
+                if profile is not None:
+                    updates["remote_model_path"] = model_path
+            cfg = self.update_config(cfg.model_copy(update=updates))
+
         proj = cfg.remote_project_dir.rstrip("/")
-        gpu_arg = f" {gpu_id.strip()}" if gpu_id and gpu_id.strip() else ""
-        env_exports = " ".join(
-            [
-                f"VLLM_HOST={cfg.vllm_host!r}",
-                f"VLLM_PORT={int(cfg.vllm_port)}",
-                f"VLLM_SERVED_MODEL_NAME={cfg.vllm_served_model_name!r}",
-                f"VLLM_MAX_MODEL_LEN={int(cfg.vllm_max_model_len)}",
-                f"VLLM_GPU_MEMORY_UTILIZATION={cfg.vllm_gpu_memory_utilization}",
-                f"VLLM_TMUX_SESSION={cfg.vllm_tmux_session!r}",
-                f"VLLM_IDLE_TIMEOUT_SECONDS={int(cfg.vllm_idle_timeout_seconds)}",
-            ]
-        )
-        remote_cmd = f"cd {proj!r} && {env_exports} bash scripts/start_vllm_31b.sh{gpu_arg}"
+        gpu_trimmed = gpu_id.strip() if gpu_id else ""
+        gpu_arg = f" {shlex.quote(gpu_trimmed)}" if gpu_trimmed else ""
+        env_parts = [
+            f"VLLM_HOST={shlex.quote(cfg.vllm_host)}",
+            f"VLLM_PORT={int(cfg.vllm_port)}",
+            f"VLLM_SERVED_MODEL_NAME={shlex.quote(served_name)}",
+            f"VLLM_MAX_MODEL_LEN={effective_max_len}",
+            f"VLLM_GPU_MEMORY_UTILIZATION={cfg.vllm_gpu_memory_utilization}",
+            f"VLLM_TMUX_SESSION={shlex.quote(tmux_session)}",
+            f"VLLM_IDLE_TIMEOUT_SECONDS={int(cfg.vllm_idle_timeout_seconds)}",
+        ]
+        if model_path:
+            env_parts.append(f"VLLM_MODEL_PATH={shlex.quote(model_path)}")
+            env_parts.append(f"REMOTE_MODEL_PATH={shlex.quote(model_path)}")
+        env_exports = " ".join(env_parts)
+
+        stop_other_cmds: list[str] = []
+        if profile is not None:
+            for other in REMOTE_MODEL_PRESETS:
+                if other.tmux_session != tmux_session:
+                    stop_other_cmds.append(
+                        f"(VLLM_TMUX_SESSION={shlex.quote(other.tmux_session)} bash scripts/stop_vllm_31b.sh >/dev/null 2>&1 || true)"
+                    )
+        pre_step = " && ".join(stop_other_cmds) + " && " if stop_other_cmds else ""
+        remote_cmd = f"cd {shlex.quote(proj)} && {pre_step}{env_exports} bash {shlex.quote(script)}{gpu_arg}"
         res = self._run_ssh_action("start_remote_vllm", cfg, remote_cmd, timeout_s=30.0)
         if res.ok:
             with self._lock:
@@ -417,6 +494,7 @@ class RemoteLLMService:
 __all__ = [
     "CommandRunner",
     "EndpointHealthProbe",
+    "REMOTE_MODEL_PRESETS",
     "RemoteLLMService",
     "_format_log_tail",
     "_parse_gpu_summary",

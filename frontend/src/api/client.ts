@@ -5,6 +5,7 @@ import type {
   LLMConfigDTO,
   LLMStatusResponse,
   RemoteControlResult,
+  RemoteModelPreset,
   StepTraceEvent,
   WorkspaceValidationResponse,
 } from "../types/api";
@@ -108,10 +109,21 @@ export const apiClient = {
     return requestJson("/api/llm/tunnel/stop", { method: "POST" });
   },
 
-  startRemoteVLLM(gpuId?: string): Promise<RemoteControlResult> {
+  getRemoteModelPresets(): Promise<RemoteModelPreset[]> {
+    return requestJson("/api/llm/presets");
+  },
+
+  startRemoteVLLM(
+    gpuId?: string,
+    opts?: { modelId?: string; maxModelLen?: number }
+  ): Promise<RemoteControlResult> {
     return requestJson("/api/llm/remote/start", {
       method: "POST",
-      body: JSON.stringify({ gpu_id: gpuId || null }),
+      body: JSON.stringify({
+        gpu_id: gpuId || null,
+        model_id: opts?.modelId || null,
+        max_model_len: opts?.maxModelLen ?? null,
+      }),
     });
   },
 

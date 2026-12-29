@@ -10,10 +10,19 @@ from ..schemas import (
     LLMConfigDTO,
     LLMStatusResponse,
     RemoteControlResult,
+    RemoteModelPreset,
     RemoteVLLMStartRequest,
 )
 
 router = APIRouter(prefix="/api/llm", tags=["llm"])
+
+
+@router.get("/presets", response_model=list[RemoteModelPreset])
+def list_remote_model_presets(
+    service: RemoteLLMService = Depends(get_llm_service),
+) -> list[RemoteModelPreset]:
+    """Return remote vLLM model presets and their corresponding server launch scripts."""
+    return service.list_remote_model_presets()
 
 
 @router.get("/config", response_model=LLMConfigDTO)
@@ -59,7 +68,9 @@ def start_remote_vllm(
 ) -> RemoteControlResult:
     """Start remote vLLM server inside tmux over SSH."""
     gpu_id = body.gpu_id if body is not None else None
-    return service.start_remote_vllm(gpu_id=gpu_id)
+    model_id = body.model_id if body is not None else None
+    max_model_len = body.max_model_len if body is not None else None
+    return service.start_remote_vllm(gpu_id=gpu_id, model_id=model_id, max_model_len=max_model_len)
 
 
 @router.post("/remote/stop", response_model=RemoteControlResult)

@@ -329,6 +329,40 @@ def test_fastapi_tasks_jobs_steps_and_llm_endpoints(tmp_path: Path, monkeypatch:
         assert stop_res["ok"] is True
         assert any("stop_vllm_31b.sh" in cmd[-1] for cmd in ssh_commands)
 
+        # Verify model presets endpoint and dynamic script/context routing for Qwen4 vs Gemma4.
+        presets_res = client.get("/api/llm/presets")
+        assert presets_res.status_code == 200
+        preset_ids = [p["model_id"] for p in presets_res.json()]
+        assert "gemma-4-31b-it-qat-w4a16-ct" in preset_ids
+        assert "qwen4-35b-a3b-awq-w4a16" in preset_ids
+
+        ssh_commands.clear()
+        qwen_start = client.post(
+            "/api/llm/remote/start",
+            json={"gpu_id": "0", "model_id": "qwen4-35b-a3b-awq-w4a16", "max_model_len": 131072},
+        )
+        assert qwen_start.status_code == 200
+        assert qwen_start.json()["ok"] is True
+        assert any("scripts/start_vllm_qwen4.sh 0" in cmd[-1] for cmd in ssh_commands)
+        assert any("VLLM_MAX_MODEL_LEN=131072" in cmd[-1] for cmd in ssh_commands)
+        assert any("VLLM_TMUX_SESSION=vllm_gemma4_31b" in cmd[-1] and "stop_vllm_31b.sh" in cmd[-1] for cmd in ssh_commands)
+        updated_cfg = client.get("/api/llm/config").json()
+        assert updated_cfg["llm_model"] == "qwen4-35b-a3b-awq-w4a16"
+        assert updated_cfg["vllm_tmux_session"] == "vllm_qwen4_35b"
+        assert updated_cfg["vllm_max_model_len"] == 131072
+        assert updated_cfg["llm_max_context_tokens"] == 131072
+
+        ssh_commands.clear()
+        gemma_start = client.post(
+            "/api/llm/remote/start",
+            json={"model_id": "gemma-4-31b-it-qat-w4a16-ct", "max_model_len": 32768},
+        )
+        assert gemma_start.status_code == 200
+        assert gemma_start.json()["ok"] is True
+        assert any("scripts/start_vllm_31b.sh" in cmd[-1] for cmd in ssh_commands)
+        assert any("VLLM_MAX_MODEL_LEN=32768" in cmd[-1] for cmd in ssh_commands)
+        assert any("VLLM_TMUX_SESSION=vllm_qwen4_35b" in cmd[-1] and "stop_vllm_31b.sh" in cmd[-1] for cmd in ssh_commands)
+
         # Verify DELETE /api/jobs/{job_id} removes the job folder and traces from disk.
         del_res = client.delete(f"/api/jobs/{job_id}")
         assert del_res.status_code == 200

@@ -245,6 +245,16 @@ export interface LLMStatusResponse {
   error: string | null;
 }
 
+export interface RemoteModelPreset {
+  model_id: string;
+  label: string;
+  script: string;
+  model_path: string;
+  tmux_session: string;
+  default_max_model_len: number;
+  context_options: number[];
+}
+
 export interface RemoteControlResult {
   ok: boolean;
   action: string;

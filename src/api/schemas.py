@@ -131,10 +131,32 @@ class LLMConfigDTO(BaseModel):
     tunnel_remote_port: int = Field(default=8002, ge=1, le=65535)
 
 
+class RemoteModelPreset(BaseModel):
+    """Supported remote vLLM model profile mapped to a server launch script."""
+
+    model_id: str
+    label: str
+    script: str
+    model_path: str
+    tmux_session: str
+    default_max_model_len: int = 32768
+    context_options: list[int] = Field(default_factory=lambda: [16384, 32768, 65536, 131072])
+
+
 class RemoteVLLMStartRequest(BaseModel):
-    """Optional GPU override when starting remote vLLM inference from the UI."""
+    """Optional overrides when starting remote vLLM inference from the UI."""
 
     gpu_id: str | None = Field(default=None, description="Optional GPU index (auto-picks idlest if empty).")
+    model_id: str | None = Field(
+        default=None,
+        description="Optional model ID override; routes to the matching server launch script.",
+    )
+    max_model_len: int | None = Field(
+        default=None,
+        ge=1024,
+        le=262144,
+        description="Optional context length (max-model-len) override passed to the server script.",
+    )
 
 
 class RemoteControlResult(BaseModel):

@@ -10,7 +10,15 @@ import {
   type ActionState,
 } from "../components/llm/shared";
 import { StatusBadge } from "../components/StatusBadge";
-import type { LLMConfigDTO, LLMMode, LLMStatusResponse } from "../types/api";
+import type {
+  LLMConfigDTO,
+  LLMMode,
+  LLMStatusResponse,
+  RemoteModelPreset,
+} from "../types/api";
+
+const formatContextLabel = (tokens: number): string =>
+  tokens >= 1024 && tokens % 1024 === 0 ? `${tokens / 1024}K` : String(tokens);
 
 interface RemoteLLMViewProps {
   status: LLMStatusResponse | null;
@@ -26,6 +34,9 @@ export const RemoteLLMView: React.FC<RemoteLLMViewProps> = ({ status, onStatusRe
   const [showLogTail, setShowLogTail] = useState(false);
   const [monitorEnabled, setMonitorEnabled] = useState(false);
   const [gpuOverride, setGpuOverride] = useState("");
+  const [modelPresets, setModelPresets] = useState<RemoteModelPreset[]>([]);
+  const [selectedModelId, setSelectedModelId] = useState("");
+  const [selectedMaxLen, setSelectedMaxLen] = useState<number>(32768);
   const [actionStates, setActionStates] = useState<Record<ActionKey, ActionState>>(INITIAL_ACTIONS);
 
   const pollInFlightRef = useRef(false);
@@ -60,17 +71,22 @@ export const RemoteLLMView: React.FC<RemoteLLMViewProps> = ({ status, onStatusRe
   useEffect(() => {
     setLoadingConfig(true);
     setLoadError(null);
-    apiClient
-      .getLLMConfig()
-      .then((cfg) => {
+    Promise.all([
+      apiClient.getLLMConfig(),
+      apiClient.getRemoteModelPresets().catch(() => [] as RemoteModelPreset[]),
+    ])
+      .then(([cfg, presets]) => {
         if (!mountedRef.current) return;
         const normalized: LLMConfigDTO = {
           ...cfg,
           llm_mode: cfg.llm_mode || "remote_vllm",
         };
+        setModelPresets(presets);
         setConfig(normalized);
         setSavedConfig(normalized);
         setGpuOverride(normalized.vllm_gpu_id || "");
+        setSelectedModelId(normalized.vllm_served_model_name || normalized.llm_model || "");
+        setSelectedMaxLen(normalized.vllm_max_model_len || normalized.llm_max_context_tokens || 32768);
         void refreshSafe(normalized.llm_mode === "remote_vllm");
       })
       .catch((err) => {
@@ -168,6 +184,8 @@ export const RemoteLLMView: React.FC<RemoteLLMViewProps> = ({ status, onStatusRe
       setConfig(normalized);
       setSavedConfig(normalized);
       setGpuOverride(normalized.vllm_gpu_id || "");
+      setSelectedModelId(normalized.vllm_served_model_name || normalized.llm_model || "");
+      setSelectedMaxLen(normalized.vllm_max_model_len || normalized.llm_max_context_tokens || 32768);
       const latest = await refreshSafe(normalized.llm_mode === "remote_vllm");
       if (latest?.llm_reachable) {
         return { ok: true, message: "Configuration saved to .env and endpoint is reachable." };
@@ -234,6 +252,45 @@ export const RemoteLLMView: React.FC<RemoteLLMViewProps> = ({ status, onStatusRe
   };
 
   const idleMinutes = Math.round((config?.vllm_idle_timeout_seconds ?? 7200) / 60);
+  const activePreset = modelPresets.find((p) => p.model_id === selectedModelId) ?? null;
+  const activeContextOptions = activePreset?.context_options ?? [16384, 32768, 65536, 131072, 262144];
+
+  const applyModelPreset = (modelId: string) => {
+    setSelectedModelId(modelId);
+    const preset = modelPresets.find((p) => p.model_id === modelId);
+    if (!config) return;
+    if (preset) {
+      const nextMaxLen = preset.context_options.includes(selectedMaxLen)
+        ? selectedMaxLen
+        : preset.default_max_model_len;
+      setSelectedMaxLen(nextMaxLen);
+      setConfig({
+        ...config,
+        llm_model: preset.model_id,
+        vllm_served_model_name: preset.model_id,
+        vllm_tmux_session: preset.tmux_session,
+        remote_model_path: preset.model_path,
+        vllm_max_model_len: nextMaxLen,
+        llm_max_context_tokens: nextMaxLen,
+      });
+    } else {
+      setConfig({
+        ...config,
+        llm_model: modelId,
+        vllm_served_model_name: modelId,
+      });
+    }
+  };
+
+  const applySelectedMaxLen = (val: number) => {
+    setSelectedMaxLen(val);
+    if (!config) return;
+    setConfig({
+      ...config,
+      vllm_max_model_len: val,
+      llm_max_context_tokens: val,
+    });
+  };
 
   return (
     <div>
@@ -376,7 +433,7 @@ export const RemoteLLMView: React.FC<RemoteLLMViewProps> = ({ status, onStatusRe
           <div className="glass-card">
             <div className="row-between">
               <span className="field-label" style={{ marginBottom: 0 }}>
-                2. Remote vLLM Server ({config.vllm_tmux_session || "tmux"})
+                2. Remote vLLM Server ({activePreset?.tmux_session || config.vllm_tmux_session || "tmux"})
               </span>
               <StatusBadge
                 status={
@@ -399,7 +456,53 @@ export const RemoteLLMView: React.FC<RemoteLLMViewProps> = ({ status, onStatusRe
                 ? ` · probed ${status.last_probe_age_s}s ago`
                 : ""}
             </div>
-            <div className="row-gap" style={{ marginTop: "0.85rem" }}>
+            <div style={{ marginTop: "0.65rem", display: "flex", flexDirection: "column", gap: "0.5rem" }}>
+              <div>
+                <label className="field-label" style={{ marginBottom: "0.25rem" }}>
+                  Model ID &amp; Server Script
+                </label>
+                <select
+                  className="select-glass mono"
+                  style={{ width: "100%" }}
+                  value={selectedModelId}
+                  onChange={(e) => applyModelPreset(e.target.value)}
+                >
+                  {modelPresets.map((preset) => (
+                    <option key={preset.model_id} value={preset.model_id}>
+                      {preset.label} ({preset.model_id})
+                    </option>
+                  ))}
+                  {!activePreset && selectedModelId && (
+                    <option value={selectedModelId}>{selectedModelId} (custom)</option>
+                  )}
+                </select>
+              </div>
+              <div>
+                <label className="field-label" style={{ marginBottom: "0.25rem" }}>
+                  Context Window{" "}
+                  <span className="mono" style={{ color: "var(--accent)", fontWeight: 500 }}>
+                    ({selectedMaxLen.toLocaleString()})
+                  </span>
+                </label>
+                <div className="row-gap">
+                  {activeContextOptions.map((val) => (
+                    <button
+                      key={val}
+                      type="button"
+                      className={`pill-btn ${selectedMaxLen === val ? "active" : ""}`}
+                      onClick={() => applySelectedMaxLen(val)}
+                    >
+                      {formatContextLabel(val)}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="mono" style={{ fontSize: "0.72rem", color: "var(--text-muted)" }}>
+                Script: <span style={{ color: "var(--accent)" }}>{activePreset?.script || "scripts/start_vllm_31b.sh"}</span>
+                {" · "}max-len={selectedMaxLen}
+              </div>
+            </div>
+            <div className="row-gap" style={{ marginTop: "0.75rem" }}>
               <input
                 className="input-glass mono"
                 style={{ width: "145px" }}
@@ -416,8 +519,20 @@ export const RemoteLLMView: React.FC<RemoteLLMViewProps> = ({ status, onStatusRe
                   runAction(
                     "start_vllm",
                     async () => {
-                      const res = await apiClient.startRemoteVLLM(gpuOverride);
-                      if (res.ok) setMonitorEnabled(true);
+                      const res = await apiClient.startRemoteVLLM(gpuOverride, {
+                        modelId: selectedModelId || undefined,
+                        maxModelLen: selectedMaxLen,
+                      });
+                      if (res.ok) {
+                        setMonitorEnabled(true);
+                        const latestCfg = await apiClient.getLLMConfig();
+                        const normalized: LLMConfigDTO = {
+                          ...latestCfg,
+                          llm_mode: latestCfg.llm_mode || "remote_vllm",
+                        };
+                        setConfig(normalized);
+                        setSavedConfig(normalized);
+                      }
                       return res;
                     },
                     "probe"
@@ -474,10 +589,22 @@ export const RemoteLLMView: React.FC<RemoteLLMViewProps> = ({ status, onStatusRe
           isBusy={isAnyBusy}
           showApiKey={showApiKey}
           saveState={actionStates.save}
+          modelPresets={modelPresets}
+          onSelectModelPreset={applyModelPreset}
           onToggleShowApiKey={() => setShowApiKey((prev) => !prev)}
-          onChange={setConfig}
+          onChange={(next) => {
+            setConfig(next);
+            if (next.llm_mode === "remote_vllm") {
+              setSelectedModelId(next.vllm_served_model_name || next.llm_model || "");
+              setSelectedMaxLen(next.vllm_max_model_len || next.llm_max_context_tokens || 32768);
+            }
+          }}
           onReset={() => {
-            if (savedConfig) setConfig(savedConfig);
+            if (savedConfig) {
+              setConfig(savedConfig);
+              setSelectedModelId(savedConfig.vllm_served_model_name || savedConfig.llm_model || "");
+              setSelectedMaxLen(savedConfig.vllm_max_model_len || savedConfig.llm_max_context_tokens || 32768);
+            }
           }}
           onSubmit={handleSaveConfig}
         />
