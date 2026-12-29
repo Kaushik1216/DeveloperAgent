@@ -427,12 +427,17 @@ class TaskWorkspaceManager:
                 configure_pytest=True,
             )
             if extra_packages:
-                self.docker_manager.install_packages_in_container(container_id, list(extra_packages))
+                pkgs = list(extra_packages)
+                ok_bulk, _ = self.docker_manager.install_packages_in_container(container_id, pkgs)
+                if not ok_bulk and len(pkgs) > 1:
+                    for pkg in pkgs:
+                        self.docker_manager.install_packages_in_container(container_id, [pkg])
 
             cmd = self._build_scoped_test_command(task.test_patch)
             attempted_mods: set[str] = set()
             code, out, err = 0, "", ""
-            for _ in range(4):
+            # Keep retrying until pytest stops surfacing new resolvable missing modules (no fixed retry cap).
+            while True:
                 code, out, err = self.docker_manager.exec_in_container(
                     container_id,
                     cmd,

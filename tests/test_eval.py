@@ -210,3 +210,90 @@ def test_extract_missing_modules_catches_import_and_optional_assertions() -> Non
         "AssertionError: orjson must be installed to use ORJSONResponse\n"
     )
     assert _extract_missing_modules(sample) == ["inline_snapshot", "ujson", "orjson"]
+
+
+def test_verify_patch_docker_installs_all_missing_modules_and_extra_packages(tmp_path: Path) -> None:
+    from src.eval.models import EvalTask
+
+    snap = tmp_path / "acme__demo"
+    snap.mkdir()
+
+    class FakeDockerManager:
+        def __init__(self) -> None:
+            self.installed_batches: list[list[str]] = []
+            self.exec_calls = 0
+            self.stopped: list[str] = []
+            self._missing_seq = [
+                "mod_one",
+                "mod_two",
+                "mod_three",
+                "mod_four",
+                "mod_five",
+                "mod_six",
+            ]
+
+        def start_container(self, name_prefix: str = "devagent_verify") -> str:
+            return "cid-verify"
+
+        def copy_snapshot_to_container(self, container_id: str, source: Path, base_commit: str) -> None:
+            pass
+
+        def apply_patch_in_container(self, container_id: str, patch_text: str) -> tuple[bool, str]:
+            return True, ""
+
+        def setup_container_environment(
+            self, container_id: str, repo_slug: str, *, configure_pytest: bool = True
+        ) -> None:
+            pass
+
+        def install_packages_in_container(
+            self, container_id: str, packages: list[str], *, timeout_s: int = 180
+        ) -> tuple[bool, str]:
+            self.installed_batches.append(list(packages))
+            # Simulate one bad package failing the bulk extra_packages install while others succeed individually.
+            if len(packages) > 1 and "badpkg==0.1" in packages:
+                return False, "resolution error"
+            if packages == ["badpkg==0.1"]:
+                return False, "not found"
+            return True, "ok"
+
+        def exec_in_container(
+            self,
+            container_id: str,
+            command: str,
+            *,
+            timeout_s: int = 120,
+            env: dict[str, str] | None = None,
+        ) -> tuple[int, str, str]:
+            idx = self.exec_calls
+            self.exec_calls += 1
+            if idx < len(self._missing_seq):
+                return 2, f"ModuleNotFoundError: No module named '{self._missing_seq[idx]}'", ""
+            return 0, "1 passed", ""
+
+        def stop_container(self, container_id: str) -> None:
+            self.stopped.append(container_id)
+
+    fake = FakeDockerManager()
+    ws_mgr = TaskWorkspaceManager(tmp_path, use_docker=True, docker_manager=fake)  # type: ignore[arg-type]
+    task = EvalTask(
+        instance_id="acme__demo-1",
+        repo="acme/demo",
+        base_commit="HEAD",
+        problem_statement="demo",
+        test_patch="",
+    )
+    extra = ["pkg1==1.0", "badpkg==0.1", "pkg2==2.0", "pkg3==3.0", "pkg4==4.0", "pkg5==5.0"]
+    res = ws_mgr.verify_patch(task, "", extra_packages=extra)
+
+    assert res.passed is True
+    assert res.exit_code == 0
+    # Bulk attempt failed, so each extra package was retried individually.
+    assert fake.installed_batches[0] == extra
+    for pkg in extra:
+        assert [pkg] in fake.installed_batches
+    # All 6 sequential missing modules were auto-installed (exceeding the old cap of 4).
+    for mod in fake._missing_seq:
+        assert [mod.replace("_", "-")] in fake.installed_batches
+    assert fake.exec_calls == 7
+    assert fake.stopped == ["cid-verify"]
