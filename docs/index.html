@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Architecture &amp; Code Docs — Developer Agent</title>
+  <title>Architecture Overview — Developer Agent Docs</title>
   <link rel="stylesheet" href="../assets/style.css">
 </head>
 <body>
@@ -11,7 +11,7 @@
     <aside class="sidebar">
       <div class="brand">Developer Agent</div>
       <div class="brand-sub">Zero-Framework Engineering Docs</div>
-      <div class="nav-section">Documentation</div>
+      <div class="nav-section">Core Architecture</div>
       <ul class="nav-list">
         <li><a href="index.html" class="active">Architecture Overview</a></li>
         <li><a href="llm-client.html">Remote LLM Client</a></li>
@@ -19,8 +19,16 @@
         <li><a href="prompt-builder.html">Prompt Builder</a></li>
         <li><a href="memory-management.html">Memory Management</a></li>
         <li><a href="tools-execution.html">Tools &amp; Sandbox</a></li>
+      </ul>
+      <div class="nav-section">Evaluation &amp; Runtime</div>
+      <ul class="nav-list">
         <li><a href="evaluation-harness.html">Evaluation Harness</a></li>
         <li><a href="docker-sandbox.html">Docker Sandbox</a></li>
+      </ul>
+      <div class="nav-section">Platform &amp; UI</div>
+      <ul class="nav-list">
+        <li><a href="observability-and-jobs.html">Observability &amp; Jobs</a></li>
+        <li><a href="api-and-portal.html">FastAPI &amp; Web Portal</a></li>
       </ul>
       <div class="nav-section">Cross Links</div>
       <ul class="nav-list">
@@ -33,104 +41,196 @@
       <div class="breadcrumbs">Docs / Overview</div>
       <h1>System Architecture &amp; Low-Level Design <span class="badge badge-done">Implemented</span></h1>
       <p class="lead">
-        Low-level, framework-free Developer Agent built in pure Python (<code>httpx</code> + stdlib only).
-        Every subsystem is structured around an acyclic Low-Level Design (LLD) DAG and strict SOLID interfaces.
+        Zero-framework software engineering agent built in pure Python (<code>httpx</code> + <code>fastapi</code> +
+        <code>uvicorn</code> + stdlib) paired with a React 19 + TypeScript + Vite control and observability portal.
+        Every subsystem obeys an acyclic Low-Level Design (LLD) dependency DAG and strict SOLID protocol boundaries.
       </p>
 
-      <div class="callout">
-        <strong>Implementation Status:</strong> All 6 core packages (<code>src/llm</code>,
-        <code>src/tools</code>, <code>src/memory</code>, <code>src/prompt</code>, <code>src/agent</code>, and
-        <code>src/eval</code>) are implemented and verified with unit and integration tests inside <code>.venv</code>.
+      <div class="meta-grid">
+        <div class="meta-card"><div class="meta-label">Backend Packages</div><div class="meta-value">9 under src/</div></div>
+        <div class="meta-card"><div class="meta-label">Web Portal</div><div class="meta-value">React 19 + Vite</div></div>
+        <div class="meta-card"><div class="meta-label">Isolation</div><div class="meta-value">Sandbox + Docker A/B</div></div>
+        <div class="meta-card"><div class="meta-label">Collected Tests</div><div class="meta-value">73 across 9 suites</div></div>
+        <div class="meta-card"><div class="meta-label">Agent Frameworks</div><div class="meta-value">0 (pure Python)</div></div>
       </div>
 
-      <h2>High-Level Sequence Diagram</h2>
+      <nav class="toc" aria-label="On this page">
+        <div class="toc-title">On This Page</div>
+        <ul class="toc-list">
+          <li><a href="#dag">1. Acyclic Package Dependency DAG</a></li>
+          <li><a href="#solid">2. SOLID &amp; Protocol Design Matrix</a></li>
+          <li><a href="#packages">3. Complete Package &amp; Layer Inventory</a></li>
+          <li><a href="#key-capabilities">4. Key Architectural Capabilities</a></li>
+          <li><a href="#execution-modes">5. Execution Entrypoints &amp; Modes</a></li>
+          <li><a href="#tests">6. Verification &amp; Test Suite Matrix</a></li>
+          <li><a href="#docs-index">7. Detailed Component Docs Index</a></li>
+          <li><a href="#diagrams">8. Interactive Diagrams</a></li>
+        </ul>
+      </nav>
+
+      <h2 id="dag">1. Acyclic Package Dependency DAG</h2>
+      <pre><code>src/observability/ &lt;───────────────────────────────────────────────────────────────────┐
+(StepTraceEvent, StepTraceSink, DiskStepTraceSink, LiveEventBus, CompositeTraceSink)   │
+        ^                                                                              │
+        │ (Protocol / DIP)                                                             │
+src/tools/   ──&gt;  src/memory/  ──&gt;  src/prompt/  ──&gt;  src/agent/  ──&gt;  src/eval/      │
+(WorkspaceSandbox, (3-Tier Memory,   (KV-Stable 5L,    (ReAct Loop,     (TaskRunner,  │
+ DockerTools,       Truncator,        BFS Snapshot,     Multi-Tool,      Docker A/B,   │
+ Registry, AST)     JSONL Store)      BPE Budgeter)     Verify Gate)     Reporter)     │
+                                                            ^                 ^        │
+                                                            │ (Protocol / DIP)│        │
+                                                       src/llm/ &lt;─── src/jobs/ &lt;─── src/api/ &lt;─── frontend/
+                                                       (HTTP/SSE,    (JobManager,   (FastAPI REST  (React 19 Glass UI,
+                                                        Tunnel,       JobDiskStore,  + SSE Stream,  4 Views, Diff Viewer,
+                                                        Repetition)   TaskCatalog)   LLMService)    SSE Live Traces)</code></pre>
+
+      <h2 id="solid">2. SOLID &amp; Protocol Design Matrix</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Principle</th><th>Architectural Realization</th><th>Key Symbols</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Single Responsibility (SRP)</strong></td>
+              <td>Every safety boundary, schema, truncation policy, persistence format, parser, guard, and log parser lives in a dedicated class or pure helper module.</td>
+              <td><code>WorkspaceSandbox</code>, <code>ToolSpec</code>, <code>ObservationTruncator</code>, <code>TrajectoryStore</code>, <code>ActionParser</code>, <code>LoopDetector</code>, <code>DotenvConfigStore</code>, <code>vllm_log_parser</code></td>
+            </tr>
+            <tr>
+              <td><strong>Open/Closed (OCP)</strong></td>
+              <td>Adding a tool requires only subclassing <code>BaseTool</code> and registering in <code>ToolRegistry</code>; OpenAI schema export, text docs, validation, and ReAct dispatch adapt automatically.</td>
+              <td><code>BaseTool</code>, <code>ToolRegistry</code>, <code>ToolSchemaSerializer</code>, <code>create_default_registry</code></td>
+            </tr>
+            <tr>
+              <td><strong>Liskov Substitution (LSP)</strong></td>
+              <td>Local tools and Docker-backed tools share identical <code>_SPEC</code> schemas and uniform <code>execute(**kwargs) -&gt; ToolResult</code> contracts without raising out of <code>dispatch()</code>.</td>
+              <td><code>ListDirTool</code> / <code>DockerListDirTool</code>, <code>ReadFileTool</code> / <code>DockerReadFileTool</code>, <code>EditFileTool</code> / <code>DockerEditFileTool</code>, <code>WriteFileTool</code> / <code>DockerWriteFileTool</code>, <code>SearchCodeTool</code> / <code>DockerSearchCodeTool</code>, <code>RunShellTool</code> / <code>DockerRunShellTool</code></td>
+            </tr>
+            <tr>
+              <td><strong>Interface Segregation &amp; DIP</strong></td>
+              <td>Orchestrators depend on minimal structural <code>Protocol</code>s rather than concrete HTTP clients, Docker CLI, disk stores, or FastAPI objects.</td>
+              <td><code>LLMClientProtocol</code>, <code>LLMResponseLike</code>, <code>TokenEstimator</code>, <code>CompactionSummarizer</code>, <code>ContainerExecutor</code>, <code>AgentFactory</code>, <code>StepTraceSink</code>, <code>EndpointHealthProbe</code></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="packages">3. Complete Package &amp; Layer Inventory</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Layer</th><th>Package</th><th>Core Public Symbols</th><th>Primary Responsibility</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Transport</td><td><code>src/llm/</code> <span class="small-note">(local)</span></td><td><code>LLMConfig</code>, <code>RemoteLLMClient</code>, <code>SSHTunnel</code>, <code>load_dotenv</code></td><td>Direct HTTP/SSE client (<code>remote_vllm</code> + <code>openai_compatible</code>), retries, runaway-thinking cutoff, SSH tunnel.</td></tr>
+            <tr><td>Layer 1</td><td><code>src/tools/</code></td><td><code>WorkspaceSandbox</code>, <code>ToolRegistry</code>, <code>ToolSpec</code>, 6 local + 6 Docker tools, <code>formatting.py</code></td><td>Path/symlink-confined filesystem, priority-sorted search, CRLF+AST edits, timeout-guarded shell.</td></tr>
+            <tr><td>Layer 2</td><td><code>src/memory/</code></td><td><code>MemoryManager</code>, <code>PinnedFacts</code>, <code>TrajectoryStore</code>, <code>ObservationTruncator</code></td><td>Append-only raw store, 60-turn rolling buffer, 260L/24KB head+tail clamp, stale-read eviction, atomic compaction.</td></tr>
+            <tr><td>Layer 3</td><td><code>src/prompt/</code></td><td><code>PromptBuilder</code>, <code>ToolSchemaSerializer</code>, <code>EnvironmentSnapshotBuilder</code>, <code>CharHeuristicTokenEstimator</code></td><td>KV-cache-stable prompt ordering (L1&rarr;L2&rarr;L4&rarr;L3&rarr;L5), BFS repo snapshot, multi-tool step grouping, 1.18&times; BPE budgeter.</td></tr>
+            <tr><td>Layer 4</td><td><code>src/agent/</code></td><td><code>ReactAgent</code>, <code>AgentState</code>, <code>ActionParser</code>, <code>LoopDetector</code>, CLI</td><td>Multi-tool batching, parallel read-only dispatch, per-file loop reset, Verification Gate, baseline/post full-suite hooks, cancellation.</td></tr>
+            <tr><td>Layer 5</td><td><code>src/eval/</code></td><td><code>EvalRunner</code>, <code>TaskWorkspaceManager</code>, <code>DockerSandboxManager</code>, <code>EvalReporter</code>, <code>load_tasks</code></td><td>Two-phase hermetic evaluation, Docker A/B isolation, exec&rarr;verify dep auto-sync, failure taxonomy, HTML/JSON reports.</td></tr>
+            <tr><td>Observability</td><td><code>src/observability/</code></td><td><code>StepTraceEvent</code>, <code>StepTraceSink</code>, <code>DiskStepTraceSink</code>, <code>LiveEventBus</code>, <code>CompositeTraceSink</code></td><td>Full per-step prompt/memory/LLM/tool traces persisted atomically to disk and fanned out to SSE subscribers.</td></tr>
+            <tr><td>Jobs</td><td><code>src/jobs/</code></td><td><code>JobManager</code>, <code>JobDiskStore</code>, <code>TaskCatalogService</code>, <code>atomic_write_text</code></td><td>Async background job pool, Windows/OneDrive-safe atomic writes, task catalog caching, Mode A/B execution, rerun/cancel/delete.</td></tr>
+            <tr><td>API</td><td><code>src/api/</code></td><td><code>create_app</code>, <code>RemoteLLMService</code>, <code>DotenvConfigStore</code>, <code>vllm_log_parser</code>, 3 routers</td><td>FastAPI REST + SSE server, workspace validation, patch download, <code>.env</code> persistence, remote GPU/vLLM log progress.</td></tr>
+            <tr><td>UI Portal</td><td><code>frontend/</code></td><td><code>App</code>, <code>TaskLauncherView</code>, <code>JobsView</code>, <code>ObservabilityView</code>, <code>RemoteLLMView</code>, <code>PatchDiffViewer</code></td><td>React 19 + TS + Vite glassmorphism SPA served by FastAPI with live SSE step inspector and diff viewer.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="key-capabilities">4. Key Architectural Capabilities</h2>
+      <div class="grid">
+        <div class="card">
+          <h3>Multi-Tool &amp; Parallel Read Batching</h3>
+          <p>Parses multiple tool calls in native, <code>&lt;tool_call&gt;</code>, and fenced JSON modes. Executes read-only batches concurrently via <code>ThreadPoolExecutor</code>; keeps mutating/mixed batches strictly sequential.</p>
+        </div>
+        <div class="card">
+          <h3>KV-Cache Prefix Stability</h3>
+          <p><code>PromptBuilder</code> emits Layer 4 (active trajectory) <em>before</em> mutable Layer 3 (working memory) and groups multi-tool turns by <code>step_index</code> so vLLM reuses prefix KV cache across steps.</p>
+        </div>
+        <div class="card">
+          <h3>Verification Gate &amp; Full-Suite Hook</h3>
+          <p>Blocks premature finishes unless <strong>pre-existing</strong> repo tests pass after edits and scratch scripts are deleted. Optionally runs baseline + post full-repo pytest and bounces only new regressions back to the agent.</p>
+        </div>
+        <div class="card">
+          <h3>Two-Container Docker Sandbox</h3>
+          <p>Never bind-mounts dataset snapshots. Uses <code>python:3.13-slim</code> with bridge internet, read-only <code>/wheels</code>, ABI-aware fallback installs, <code>PYTEST_ADDOPTS</code> parity, and exec&rarr;verify package sync.</p>
+        </div>
+        <div class="card">
+          <h3>Runaway-Thinking &amp; Loop Guards</h3>
+          <p>SSE stream cuts off degenerate reasoning repetition loops (periods 1–16 over 240 chars). <code>LoopDetector</code> enforces consecutive, 2-step cycle, and sliding-window limits with per-file reset after edits.</p>
+        </div>
+        <div class="card">
+          <h3>Deep Step Observability &amp; Windows Safety</h3>
+          <p>Every step writes <code>step_XXXX.json</code> (plus <code>baseline_tests.json</code>, <code>post_tests.json</code>, <code>patch.diff</code>) via unique-temp <code>atomic_write_text()</code> with WinError 5/32 retries for OneDrive locks.</p>
+        </div>
+      </div>
+
+      <h2 id="execution-modes">5. Execution Entrypoints &amp; Modes</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Entrypoint</th><th>Command</th><th>Execution Behavior</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Web Portal (Full Stack)</td><td><code>.\.venv\Scripts\python.exe -m src.api</code></td><td>Serves FastAPI <code>/api/*</code> + built React SPA at <code>http://127.0.0.1:8080</code>. Supports Mode A (local repo) and Mode B (Docker benchmark task).</td></tr>
+            <tr><td>Single-Task CLI</td><td><code>.\.venv\Scripts\python.exe -m src.agent --workspace ... --task ...</code></td><td>Runs <code>ReactAgent</code> directly on a local workspace with optional <code>--tunnel</code> and <code>--trajectory-out</code>.</td></tr>
+            <tr><td>Evaluation Harness CLI</td><td><code>.\.venv\Scripts\python.exe -m src.eval --tasks ... --snapshots ...</code></td><td>Runs SWE benchmark batches inside isolated Docker A/B containers (or <code>--no-docker</code>), emitting JSONL, <code>summary.json</code>, and <code>report.html</code>.</td></tr>
+            <tr><td>SSH Tunnel Utility</td><td><code>.\.venv\Scripts\python.exe -m src.llm.tunnel --check-health</code></td><td>Standalone loopback SSH port-forward daemon reading defaults from <code>.env</code>.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="tests">6. Verification &amp; Test Suite Matrix (73 Tests)</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Test File</th><th>Count</th><th>Covers</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>tests/test_agent.py</code></td><td>20</td><td>State roundtrip, native/text/fenced/multi-tool parsing, loop guards &amp; selective reset, parallel read batching, overflow recovery, Verification Gate, baseline/post full-suite regression hooks.</td></tr>
+            <tr><td><code>tests/test_tools.py</code></td><td>12</td><td>Sandbox &amp; symlink escapes, bool-vs-int validation, filesystem/diff/AST syntax check, search priority &amp; Python fallback, shell timeout, Docker shell tail truncation.</td></tr>
+            <tr><td><code>tests/test_llm_client.py</code> <span class="small-note">(local)</span></td><td>10</td><td><code>.env</code> loading, health check, sync/SSE parsing, <code>parallel_tool_calls</code>, 503/malformed SSE retries, context overflow, runaway-thinking cutoff.</td></tr>
+            <tr><td><code>tests/test_observability_and_api.py</code></td><td>9</td><td><code>StepTraceEvent</code> disk+bus emission, catalog loader, FastAPI CRUD/SSE/rerun/patch/workspace validation, <code>openai_compatible</code> mode, vLLM log progress parser, OneDrive atomic write retries.</td></tr>
+            <tr><td><code>tests/test_memory.py</code></td><td>8</td><td>Head+tail line/byte truncation, append-only store, stale-read eviction, optional summarizer, atomic multi-tool compaction, outcome-preserving Tier 3 summaries.</td></tr>
+            <tr><td><code>tests/test_prompt.py</code></td><td>6</td><td>BFS snapshot ordering, schema serialization, layering &amp; KV-cache tail placement of Working Memory, epilogue notice, budget compaction loop.</td></tr>
+            <tr><td><code>tests/test_tunnel.py</code> <span class="small-note">(local)</span></td><td>4</td><td>SSH command flags, existing-port reuse, early exit error, managed start/stop lifecycle.</td></tr>
+            <tr><td><code>tests/test_eval.py</code></td><td>3</td><td>End-to-end eval harness with git snapshot, <code>task_N</code> ID mapping, missing-module extraction regexes.</td></tr>
+            <tr><td><code>tests/test_docker_sandbox.py</code></td><td>1</td><td>Full Docker sandbox integration: snapshot immutability, in-container tools, Container A/B isolation.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="docs-index">7. Detailed Component Docs Index</h2>
+      <div class="grid">
+        <div class="card"><h3><a href="llm-client.html">1. Remote LLM Client</a></h3><p>Dual-mode HTTP/SSE client, retries, runaway-thinking cutoff, SSH tunnel, and <code>.env</code> config.</p></div>
+        <div class="card"><h3><a href="react-loop.html">2. ReAct Loop &amp; State</a></h3><p>Multi-tool batching, parallel reads, loop guards, Verification Gate, baseline/post full-suite hooks, cancellation.</p></div>
+        <div class="card"><h3><a href="prompt-builder.html">3. Prompt Builder</a></h3><p>KV-cache-stable ordering, BFS env snapshot, schema serializer, step grouping, 1.18&times; BPE budgeter.</p></div>
+        <div class="card"><h3><a href="memory-management.html">4. Memory Management</a></h3><p>60-turn rolling buffer, 260L/24KB truncator, stale-read eviction, atomic compaction, outcome summaries.</p></div>
+        <div class="card"><h3><a href="tools-execution.html">5. Tools &amp; Sandbox</a></h3><p>Path/symlink confinement, 6 local + 6 Docker tools, AST syntax checks, source-first search, process-tree kills.</p></div>
+        <div class="card"><h3><a href="evaluation-harness.html">6. Evaluation Harness</a></h3><p>Two-phase hermetic evaluation, dep auto-sync, failure taxonomy, JSONL/JSON/HTML reporting.</p></div>
+        <div class="card"><h3><a href="docker-sandbox.html">7. Docker Sandbox</a></h3><p><code>python:3.13-slim</code> images, bridge net, <code>/wheels:ro</code>, ABI-aware setup, <code>PYTEST_ADDOPTS</code>.</p></div>
+        <div class="card"><h3><a href="observability-and-jobs.html">8. Observability &amp; Jobs</a></h3><p><code>StepTraceEvent</code> schema, sinks, <code>LiveEventBus</code>, <code>JobManager</code>, Mode A/B execution, disk layout.</p></div>
+        <div class="card"><h3><a href="api-and-portal.html">9. FastAPI &amp; Web Portal</a></h3><p>Every REST/SSE endpoint, <code>RemoteLLMService</code>, log progress parser, React 19 views &amp; diff viewer.</p></div>
+      </div>
+
+      <h2 id="diagrams">8. Interactive Diagrams</h2>
+      <div class="callout warn">
+        <strong>Note on diagram scope:</strong> Diagrams show the core 6-package execution flow. The full current
+        architecture (including <code>src/observability/</code>, <code>src/jobs/</code>, <code>src/api/</code>, and
+        <code>frontend/</code>) is detailed in the DAG above and dedicated reference pages.
+      </div>
       <div class="diagram-panel">
         <div class="diagram-header">
-          <strong>System Execution Sequence (CLI / EvalRunner &rarr; ReactAgent &rarr; PromptBuilder / Memory / LLM / Tools)</strong>
+          <strong>System Execution Sequence (CLI / EvalRunner &rarr; ReactAgent &rarr; Prompt / Memory / LLM / Tools)</strong>
           <a href="diagrams/system-sequence.html" target="_blank" rel="noopener">Open Interactive Diagram &#8599;</a>
         </div>
         <iframe class="diagram-frame" src="diagrams/system-sequence.html" title="Developer Agent High-Level Sequence Diagram" loading="lazy"></iframe>
       </div>
-
-      <h2>System LLD &amp; Package Dependency DAG</h2>
       <div class="diagram-panel">
         <div class="diagram-header">
           <strong>Component LLD &amp; Acyclic Package Boundaries</strong>
           <a href="diagrams/system-lld.html" target="_blank" rel="noopener">Open Interactive Diagram &#8599;</a>
         </div>
         <iframe class="diagram-frame" src="diagrams/system-lld.html" title="Developer Agent System LLD Diagram" loading="lazy"></iframe>
-      </div>
-
-      <h2>LLD &amp; SOLID Architecture Matrix</h2>
-      <table>
-        <thead>
-          <tr><th>Principle</th><th>Architectural Realization</th><th>Key Interfaces / Classes</th></tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td><strong>Single Responsibility (SRP)</strong></td>
-            <td>Isolates path confinement, schema validation, observation truncation, raw persistence, action parsing, and loop guarding into single-purpose classes.</td>
-            <td><code>WorkspaceSandbox</code>, <code>ToolSpec</code>, <code>ObservationTruncator</code>, <code>TrajectoryStore</code>, <code>ActionParser</code>, <code>LoopDetector</code></td>
-          </tr>
-          <tr>
-            <td><strong>Open/Closed (OCP)</strong></td>
-            <td>Adding a new tool requires only subclassing <code>BaseTool</code> and registering in <code>ToolRegistry</code>; prompt schema export and ReAct dispatch adapt automatically.</td>
-            <td><code>BaseTool</code>, <code>ToolRegistry</code>, <code>ToolSchemaSerializer</code></td>
-          </tr>
-          <tr>
-            <td><strong>Liskov Substitution (LSP)</strong></td>
-            <td>Every concrete tool implements uniform <code>spec</code> and <code>execute(**kwargs) -&gt; ToolResult</code> contracts without raising unhandled exceptions out of <code>dispatch()</code>.</td>
-            <td><code>ListDirTool</code>, <code>ReadFileTool</code>, <code>EditFileTool</code>, <code>WriteFileTool</code>, <code>SearchCodeTool</code>, <code>RunShellTool</code></td>
-          </tr>
-          <tr>
-            <td><strong>Interface Segregation &amp; DIP</strong></td>
-            <td>Orchestrators depend on minimal structural <code>Protocol</code>s rather than concrete network or summarizer classes.</td>
-            <td><code>LLMClientProtocol</code>, <code>TokenEstimator</code>, <code>CompactionSummarizer</code>, <code>AgentFactory</code></td>
-          </tr>
-        </tbody>
-      </table>
-
-      <h2>Dependency-Inverted Protocols &amp; Package Contracts</h2>
-      <table>
-        <thead>
-          <tr><th>Layer</th><th>Package</th><th>Core Public Types</th><th>Depends On</th></tr>
-        </thead>
-        <tbody>
-          <tr><td>Transport</td><td><code>src/llm/</code></td><td><code>LLMConfig</code>, <code>RemoteLLMClient</code>, <code>LLMResponse</code>, <code>RawToolCall</code>, <code>SSHTunnel</code></td><td><code>httpx</code>, stdlib</td></tr>
-          <tr><td>Layer 1</td><td><code>src/tools/</code></td><td><code>WorkspaceSandbox</code>, <code>ToolRegistry</code>, <code>BaseTool</code>, <code>ToolSpec</code>, <code>ToolResult</code></td><td>stdlib only</td></tr>
-          <tr><td>Layer 2</td><td><code>src/memory/</code></td><td><code>MemoryManager</code>, <code>PinnedFacts</code>, <code>TrajectoryStore</code>, <code>ObservationTruncator</code></td><td>stdlib only</td></tr>
-          <tr><td>Layer 3</td><td><code>src/prompt/</code></td><td><code>PromptBuilder</code>, <code>ToolSchemaSerializer</code>, <code>EnvironmentSnapshotBuilder</code>, <code>TokenEstimator</code></td><td><code>src/tools</code>, <code>src/memory</code></td></tr>
-          <tr><td>Layer 4</td><td><code>src/agent/</code></td><td><code>ReactAgent</code>, <code>AgentState</code>, <code>ActionParser</code>, <code>LoopDetector</code>, <code>LLMClientProtocol</code></td><td><code>tools</code>, <code>memory</code>, <code>prompt</code></td></tr>
-          <tr><td>Layer 5</td><td><code>src/eval/</code></td><td><code>EvalRunner</code>, <code>TaskWorkspaceManager</code>, <code>EvalReporter</code>, <code>load_tasks</code>, <code>FailureCategory</code></td><td><code>agent</code>, <code>tools</code>, <code>llm</code></td></tr>
-        </tbody>
-      </table>
-
-      <h2>Component Documentation Index</h2>
-      <div class="grid">
-        <div class="card">
-          <h3><a href="llm-client.html">1. Remote LLM Client</a></h3>
-          <p>Direct HTTP/SSE client, retry/backoff, context-overflow classification, and loopback SSH tunnel manager.</p>
-        </div>
-        <div class="card">
-          <h3><a href="react-loop.html">2. ReAct Loop &amp; State</a></h3>
-          <p>Think &rarr; Act &rarr; Observe state machine, serializable <code>AgentState</code>, dual-mode <code>ActionParser</code>, and <code>LoopDetector</code>.</p>
-        </div>
-        <div class="card">
-          <h3><a href="prompt-builder.html">3. Prompt Builder</a></h3>
-          <p>5-layer KV-cache prefix-stable prompt builder, schema serializer, repo snapshot, and pre-flight token budgeter.</p>
-        </div>
-        <div class="card">
-          <h3><a href="memory-management.html">4. Memory Management</a></h3>
-          <p>Append-only <code>TrajectoryStore</code>, head+tail <code>ObservationTruncator</code>, stale read eviction, and 3-tier compaction.</p>
-        </div>
-        <div class="card">
-          <h3><a href="tools-execution.html">5. Tools &amp; Sandbox</a></h3>
-          <p><code>WorkspaceSandbox</code>, <code>ToolRegistry</code>, filesystem/diff tools, ripgrep/Python search, and timeout-guarded shell.</p>
-        </div>
-        <div class="card">
-          <h3><a href="evaluation-harness.html">6. Evaluation Harness</a></h3>
-          <p>Isolated git workspace checkout, ground-truth <code>test_patch</code> verification, failure taxonomy, and HTML/JSON reports.</p>
-        </div>
       </div>
     </main>
   </div>

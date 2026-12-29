@@ -1,62 +1,76 @@
 # Developer Agent
 
-Zero-framework, low-level software engineering agent built in pure Python (`httpx` + stdlib only), structured around strict Low-Level Design (LLD) and SOLID boundaries.
+Zero-framework, low-level software engineering agent built in pure Python (`httpx` + `fastapi` + `uvicorn` + stdlib), paired with a React 19 + TypeScript + Vite web portal. Structured around an acyclic Low-Level Design (LLD) DAG and strict SOLID protocol boundaries.
 
 ## Architecture & LLD Principles
 
 ### Package Dependency DAG (Acyclic)
 
 ```
-src/observability/ ◄─────────────────────────────────────────────────────────┐
-(StepTraceSink, DiskStepTraceSink, LiveEventBus)                             │
-       ▲                                                                     │
-       │ (Protocol / DIP)                                                    │
-src/tools/   ──►  src/memory/  ──►  src/prompt/  ──►  src/agent/  ──►  src/eval/
-(Sandbox,         (3-Tier Memory,   (5-Layer Prompt,  (ReAct Loop,     (Task Runner,
- Registry,         Truncator,        Serializer,       Parser, Guard,   Git Verification,
- File/Shell)       JSONL Store)      Budgeter)         State, CLI)      Reporter, CLI)
-                                                           ▲                  ▲
-                                                           │ (Protocol / DIP) │
+src/observability/ ◄───────────────────────────────────────────────────────────────────┐
+(StepTraceEvent, StepTraceSink, DiskStepTraceSink, LiveEventBus, CompositeTraceSink)   │
+       ▲                                                                               │
+       │ (Protocol / DIP)                                                              │
+src/tools/   ──►  src/memory/  ──►  src/prompt/  ──►  src/agent/  ──►  src/eval/       │
+(WorkspaceSandbox, (3-Tier Memory,   (KV-Stable 5L,    (ReAct Loop,     (TaskRunner,   │
+ DockerTools,       Truncator,        BFS Snapshot,     Multi-Tool,      Docker A/B,    │
+ Registry, AST)     JSONL Store)      BPE Budgeter)     Verify Gate)     Reporter)      │
+                                                           ▲                  ▲         │
+                                                           │ (Protocol / DIP) │         │
                                                       src/llm/ ◄──── src/jobs/ ◄──── src/api/ ◄──── frontend/
-                                                                     (JobManager,    (FastAPI REST   (React Glass UI,
-                                                                      DiskStore,      + SSE Streams,  Sidebar Views,
-                                                                      TaskCatalog)    LLM Service)    Step Inspector)
+                                                      (HTTP/SSE,     (JobManager,    (FastAPI REST  (React 19 Glass UI,
+                                                       Tunnel,        JobDiskStore,   + SSE Stream,  4 Views, Diff Viewer,
+                                                       Repetition)    TaskCatalog)    LLMService)    SSE Live Traces)
 ```
+
+### Key Capabilities
+
+- **Multi-Tool Execution & Parallel Read Batching:** Parses single or batched tool calls in native `tool_calls[]`, XML `<tool_call>` tags, and fenced JSON blocks. Executes read-only batches concurrently via `ThreadPoolExecutor` while keeping mutating/mixed batches strictly sequential.
+- **KV-Cache Prefix-Stable Prompts:** `PromptBuilder` orders messages as `L1 (System) → L2 (BFS Snapshot + Task) → L4 (Active Trajectory grouped by step_index) → L3 (Working Memory at tail) → L5 (Epilogue)` so earlier turns stay byte-identical across steps.
+- **Three-Tier Memory & Atomic Compaction:** Append-only raw `TrajectoryStore` (JSONL), 60-turn rolling buffer with 260-line / 24 KB head+tail clamping, stale-read eviction, atomic multi-tool step splitting, outcome-preserving Tier 3 summaries, and optional `CompactionSummarizer`.
+- **Verification Gate & Baseline-Aware Full-Suite Hook:** Blocks premature completion until pre-existing repo tests pass after edits and root scratch scripts are cleaned up. Supports running full-repository pytest before turn 1 (`baseline_tests.json`) and on finish (`post_tests.json`), bouncing only new regressions back to the agent.
+- **Loop & Runaway-Thinking Guards:** `LoopDetector` enforces consecutive, 2-step oscillation, and sliding-window thresholds with per-file selective reset after edits. `RemoteLLMClient` cuts off degenerate reasoning repetition loops in SSE streams early.
+- **Two-Container Docker Sandbox:** Copies immutable snapshots (never bind-mounted) into `python:3.13-slim` containers with bridge internet, read-only `/wheels`, ABI-aware wheel fallback, `PYTEST_ADDOPTS` parity, and exec→verify installed-package sync.
+- **Deep Observability & Windows/OneDrive Resilience:** Persists `step_XXXX.json`, `patch.diff`, `baseline_tests.json`, and `post_tests.json` via unique-temp `atomic_write_text()` with WinError 5/32 retries, and streams live updates over SSE (`LiveEventBus`).
 
 ### SOLID Design Mapping
 
-- **Single Responsibility (SRP):**
-  - `WorkspaceSandbox` (`src/tools/sandbox.py`): canonical path confinement and symlink escape blocking.
-  - `ToolSpec` (`src/tools/schema.py`): parameter schema definition and strict runtime type validation.
-  - `ObservationTruncator` (`src/memory/truncator.py`): deterministic head+tail line and byte clamping.
-  - `TrajectoryStore` (`src/memory/store.py`): append-only raw JSONL persistence untouched by prompt compaction.
-  - `ActionParser` (`src/agent/parser.py`): native `tool_calls[]` and `<tool_call>` text ReAct normalization.
-  - `LoopDetector` (`src/agent/guard.py`): consecutive duplicate and 2-step oscillation cycle detection.
-- **Open/Closed (OCP):** Add new tools by subclassing `BaseTool` and registering into `ToolRegistry`; prompt schema serialization, validation, and ReAct dispatch adapt automatically.
-- **Liskov Substitution (LSP):** Every tool implements `BaseTool.spec` and `BaseTool.execute(...) -> ToolResult`.
-- **Interface Segregation & Dependency Inversion (ISP / DIP):**
-  - `ReactAgent` depends on `LLMClientProtocol` and `StepTraceSink` (satisfied by `DiskStepTraceSink`, `EventBusStepSink`, and `CompositeTraceSink`).
-  - `PromptBuilder` depends on `TokenEstimator` (`CharHeuristicTokenEstimator` default).
-  - `MemoryManager` accepts an optional `CompactionSummarizer` protocol.
-  - `EvalRunner` depends on `AgentFactory` (`DefaultAgentFactory` default).
-  - `JobManager` isolates disk persistence (`JobDiskStore`), catalog resolution (`TaskCatalogService`), and live SSE broadcasting (`LiveEventBus`) from FastAPI route handlers.
+- **Single Responsibility (SRP):** `WorkspaceSandbox`, `ToolSpec`, `ObservationTruncator`, `TrajectoryStore`, `ActionParser`, `LoopDetector`, `DotenvConfigStore`, `vllm_log_parser`.
+- **Open/Closed (OCP):** Add new tools by subclassing `BaseTool` and registering into `ToolRegistry`; prompt schema export, validation, and ReAct dispatch adapt automatically.
+- **Liskov Substitution (LSP):** Local and Docker tools share identical `_SPEC` schemas and uniform `execute(**kwargs) -> ToolResult` contracts without raising out of `dispatch()`.
+- **Interface Segregation & DIP:** Orchestrators depend on minimal `Protocol`s (`LLMClientProtocol`, `LLMResponseLike`, `TokenEstimator`, `CompactionSummarizer`, `ContainerExecutor`, `AgentFactory`, `StepTraceSink`, `EndpointHealthProbe`).
 
 ## Directory Layout
 
 | Path | Responsibility |
 | --- | --- |
-| `src/llm/` | Direct HTTP/SSE client (`RemoteLLMClient`) and SSH port-forward manager (`SSHTunnel`) |
-| `src/tools/` | `WorkspaceSandbox`, `ToolRegistry`, `list_dir`, `search_code`, `read_file`, `edit_file`, `write_file`, `run_shell` |
-| `src/memory/` | Three-tier `MemoryManager`, `PinnedFacts`, `ObservationTruncator`, `TrajectoryStore` |
-| `src/prompt/` | 5-layer KV-cache stable `PromptBuilder`, `ToolSchemaSerializer`, `EnvironmentSnapshotBuilder`, `CharHeuristicTokenEstimator` |
-| `src/agent/` | `ReactAgent`, `AgentState`, `ActionParser`, `LoopDetector`, CLI (`python -m src.agent`) |
-| `src/eval/` | `load_tasks`, `TaskWorkspaceManager`, `EvalRunner`, `EvalReporter`, CLI (`python -m src.eval`) |
-| `src/observability/` | Per-step trace models (`StepTraceEvent`, `PromptTrace`, `MemoryTrace`, `LLMResponseTrace`, `ToolExecutionTrace`), `StepTraceSink` protocol, `DiskStepTraceSink`, and `LiveEventBus` |
-| `src/jobs/` | `TaskCatalogService`, `JobDiskStore` (`jobs/<job_id>/<task_folder>/step_XXXX.json`), and async `JobManager` |
-| `src/api/` | FastAPI backend (`create_app`), REST + SSE endpoints for tasks, jobs, steps, and `RemoteLLMService` |
-| `frontend/` | React + TypeScript + Vite glassmorphism web portal (Tasks & Job Builder, Jobs & Disk Folders, Step Observability, Remote LLM Control) |
-| `tests/` | Unit & integration tests (`test_tools.py`, `test_memory.py`, `test_prompt.py`, `test_agent.py`, `test_eval.py`, `test_observability_and_api.py`, `test_llm_client.py`, `test_tunnel.py`) |
-| `docs/` & `plan/` | Component architecture portal and build tracker |
+| `src/llm/` | Direct HTTP/SSE client (`RemoteLLMClient` supporting `remote_vllm` & `openai_compatible`), runaway-thinking cutoff, `.env` loader, and `SSHTunnel` *(local/gitignored)* |
+| `src/tools/` | `WorkspaceSandbox`, `ToolRegistry`, `formatting.py`, `factory.py`, 6 local + 6 Docker tools (`list_dir`, `search_code`, `read_file`, `edit_file`, `write_file`, `run_shell`) |
+| `src/memory/` | Three-tier `MemoryManager`, `PinnedFacts`, `ObservationTruncator` (260L / 24 KB), `TrajectoryStore` |
+| `src/prompt/` | KV-cache-stable `PromptBuilder`, `ToolSchemaSerializer`, BFS `EnvironmentSnapshotBuilder`, `CharHeuristicTokenEstimator` (1.18×) |
+| `src/agent/` | `ReactAgent`, `AgentState` (incl. `CANCELLED`), dual-mode `ActionParser`, `LoopDetector`, Verification Gate, baseline/post full-suite hooks, CLI (`python -m src.agent`) |
+| `src/eval/` | `load_tasks`, `TaskWorkspaceManager`, `DockerSandboxManager`, `EvalRunner`, `EvalReporter`, CLI (`python -m src.eval`) |
+| `src/observability/` | `StepTraceEvent` sub-models, `StepTraceSink`, `DiskStepTraceSink`, `LiveEventBus`, `EventBusStepSink`, `CompositeTraceSink` |
+| `src/jobs/` | `TaskCatalogService` (mtime-cached), `JobDiskStore` + Windows-safe `atomic_write_text`, async `JobManager` (Mode A/B, cancel, rerun) |
+| `src/api/` | FastAPI backend (`create_app`), 19 REST + SSE routes (`/api/health`, `/api/tasks`, `/api/jobs`, `/api/llm`), `DotenvConfigStore`, `RemoteLLMService`, `vllm_log_parser` |
+| `docker/` | `Dockerfile.sandbox`, `Dockerfile.public`, Python 3.13 compatibility shims (`imp.py`, `telnetlib.py`) |
+| `frontend/` | React 19 + TypeScript + Vite 6 glassmorphism web portal (`TaskLauncherView`, `JobsView`, `ObservabilityView`, `RemoteLLMView`, `PatchDiffViewer`) |
+| `tests/` | 73 collected tests across 9 suites (`test_agent.py`, `test_tools.py`, `test_memory.py`, `test_prompt.py`, `test_eval.py`, `test_docker_sandbox.py`, `test_observability_and_api.py`, `test_llm_client.py`, `test_tunnel.py`) |
+| `docs/` & `plan/` | Detailed component architecture docs (`docs/index.html`) and build tracker (`plan/index.html`) |
+
+## Detailed Documentation
+
+Open [`docs/index.html`](docs/index.html) in a browser for full subsystem documentation:
+
+- [Architecture Overview](docs/index.html)
+- [ReAct Loop & State](docs/react-loop.html)
+- [Prompt Builder](docs/prompt-builder.html)
+- [Memory Management](docs/memory-management.html)
+- [Tools & Sandbox](docs/tools-execution.html)
+- [Evaluation Harness](docs/evaluation-harness.html)
+- [Docker Sandbox](docs/docker-sandbox.html)
+- [Observability & Jobs](docs/observability-and-jobs.html)
+- [FastAPI & Web Portal](docs/api-and-portal.html)
 
 ## Quickstart
 
@@ -79,14 +93,10 @@ src/tools/   ──►  src/memory/  ──►  src/prompt/  ──►  src/agen
 2. **Start the portal server (serves both FastAPI `/api/*` and the built React UI):**
 
    ```powershell
-   .\.venv\Scripts\python.exe -m src.api
-   ```
-
-   Open `http://127.0.0.1:8080` in your browser. Use `--host` and `--port` to override the defaults:
-
-   ```powershell
    .\.venv\Scripts\python.exe -m src.api --host 127.0.0.1 --port 8080
    ```
+
+   Open `http://127.0.0.1:8080` in your browser.
 
 3. **Frontend development mode with hot reload (optional, two terminals):**
 
@@ -98,10 +108,9 @@ src/tools/   ──►  src/memory/  ──►  src/prompt/  ──►  src/agen
    npm --prefix frontend run dev
    ```
 
-4. **Connecting Remote vLLM & Running Tasks in the Portal:**
-   - Connect your VPN so `REMOTE_SSH_HOST` (configured in `.env`) is reachable.
-   - Open **Remote LLM & Config** in the sidebar to start/stop the remote vLLM server (`Start vLLM` / `Stop vLLM`) and local SSH port-forward (`Start Tunnel` / `Stop Tunnel`).
-   - Select tasks in **Tasks & Job Builder** to launch jobs; live traces and persisted JSONs (`jobs/<job_id>/<task_folder>/step_XXXX.json`) appear in **Step Observability** and **Jobs & Disk Folders**.
+4. **Connecting an LLM & Running Tasks in the Portal:**
+   - Open **LLM & Config** in the sidebar to choose `remote_vllm` (SSH tunnel + vLLM lifecycle controls with live weight-loading/GPU telemetry) or `openai_compatible` (direct base URL + API key).
+   - Select catalog tasks (Mode B: Docker sandbox A/B) or add a custom local workspace task (Mode A) in **Tasks & Job Builder** to launch jobs with live SSE traces in **Step Observability** and diff review in **Jobs & Disk Folders**.
 
 ### Run Single-Task Agent CLI
 

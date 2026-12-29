@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>FastAPI Backend &amp; Web Portal — Developer Agent Docs</title>
+  <link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="brand">Developer Agent</div>
+      <div class="brand-sub">Zero-Framework Engineering Docs</div>
+      <div class="nav-section">Core Architecture</div>
+      <ul class="nav-list">
+        <li><a href="index.html">Architecture Overview</a></li>
+        <li><a href="llm-client.html">Remote LLM Client</a></li>
+        <li><a href="react-loop.html">ReAct Loop &amp; State</a></li>
+        <li><a href="prompt-builder.html">Prompt Builder</a></li>
+        <li><a href="memory-management.html">Memory Management</a></li>
+        <li><a href="tools-execution.html">Tools &amp; Sandbox</a></li>
+      </ul>
+      <div class="nav-section">Evaluation &amp; Runtime</div>
+      <ul class="nav-list">
+        <li><a href="evaluation-harness.html">Evaluation Harness</a></li>
+        <li><a href="docker-sandbox.html">Docker Sandbox</a></li>
+      </ul>
+      <div class="nav-section">Platform &amp; UI</div>
+      <ul class="nav-list">
+        <li><a href="observability-and-jobs.html">Observability &amp; Jobs</a></li>
+        <li><a href="api-and-portal.html" class="active">FastAPI &amp; Web Portal</a></li>
+      </ul>
+      <div class="nav-section">Cross Links</div>
+      <ul class="nav-list">
+        <li><a href="../plan/index.html">Master Roadmap</a></li>
+        <li><a href="../eval-data/index.html">Eval Data Registry</a></li>
+      </ul>
+    </aside>
+
+    <main class="main">
+      <div class="breadcrumbs"><a href="index.html">Docs</a> / FastAPI &amp; Web Portal</div>
+      <h1>FastAPI Backend &amp; React Web Portal <span class="badge badge-done">Implemented</span></h1>
+      <p class="lead">
+        Complete control plane and glassmorphism observability UI combining a modular FastAPI backend
+        (<code>src/api/</code>) with a React 19 + TypeScript + Vite SPA (<code>frontend/</code>). Supports task
+        browsing, custom workspace validation, multi-tool job configuration, live SSE step streaming, unified diff
+        viewing, <code>.env</code> editing, SSH tunnel control, and real-time remote vLLM weight-loading/GPU telemetry.
+      </p>
+
+      <div class="meta-grid">
+        <div class="meta-card"><div class="meta-label">Backend</div><div class="meta-value">FastAPI + Uvicorn</div></div>
+        <div class="meta-card"><div class="meta-label">API Routes</div><div class="meta-value">19 (REST + SSE)</div></div>
+        <div class="meta-card"><div class="meta-label">Frontend</div><div class="meta-value">React 19 + TS + Vite 6</div></div>
+        <div class="meta-card"><div class="meta-label">UI Views</div><div class="meta-value">4 main views</div></div>
+        <div class="meta-card"><div class="meta-label">Default URL</div><div class="meta-value">http://127.0.0.1:8080</div></div>
+      </div>
+
+      <nav class="toc" aria-label="On this page">
+        <div class="toc-title">On This Page</div>
+        <ul class="toc-list">
+          <li><a href="#app-factory">1. FastAPI App Factory, Lifespan &amp; SPA Serving</a></li>
+          <li><a href="#endpoints">2. Complete REST &amp; SSE Endpoint Reference</a></li>
+          <li><a href="#schemas">3. Key Request / Response Schemas</a></li>
+          <li><a href="#llm-service">4. RemoteLLMService, DotenvConfigStore &amp; Log Parser</a></li>
+          <li><a href="#frontend">5. React 19 Web Portal Architecture</a></li>
+          <li><a href="#views">6. Detailed Guide to the 4 Portal Views</a></li>
+          <li><a href="#launch">7. Running &amp; Developing the Portal</a></li>
+        </ul>
+      </nav>
+
+      <h2 id="app-factory">1. FastAPI App Factory, Lifespan &amp; SPA Serving (<code>src/api/app.py</code>)</h2>
+      <ul>
+        <li><code>create_app(*, job_manager=None, catalog=None, llm_service=None, frontend_dist_dir="frontend/dist")</code> injects all services via <code>app.state</code> (consumed by FastAPI <code>Depends()</code> helpers in <code>src/api/dependencies.py</code>) for clean <code>TestClient</code> isolation.</li>
+        <li>Lifespan shutdown calls <code>resolved_manager.shutdown()</code> and <code>resolved_llm.shutdown()</code> so background worker pools and managed SSH tunnels exit cleanly.</li>
+        <li>CORS allows Vite dev/preview origins on ports <code>5173</code> and <code>4173</code> (<code>localhost</code> and <code>127.0.0.1</code>).</li>
+        <li>Mounts <code>frontend/dist</code> at <code>/</code> (<code>html=True</code>) <strong>after</strong> API routers so <code>/api/*</code> routes always take precedence.</li>
+        <li>CLI entrypoint: <code>python -m src.api --host 127.0.0.1 --port 8080</code>.</li>
+      </ul>
+
+      <h2 id="endpoints">2. Complete REST &amp; SSE Endpoint Reference</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Method</th><th>Path</th><th>Router</th><th>Behavior / Status Codes</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><span class="method method-get">GET</span></td><td><code>/api/health</code></td><td><code>app.py</code></td><td>Lightweight liveness probe returning <code>{"status": "ok"}</code>.</td></tr>
+            <tr><td><span class="method method-get">GET</span></td><td><code>/api/tasks</code></td><td><code>tasks.py</code></td><td>Lists catalog tasks with optional <code>?q=</code> search and <code>?repo=</code> filter; includes unique <code>repos[]</code>.</td></tr>
+            <tr><td><span class="method method-get">GET</span></td><td><code>/api/tasks/validate-workspace</code></td><td><code>tasks.py</code></td><td>Validates <code>?path=</code>: existence, directory check, <code>.git</code> presence, and current git branch name.</td></tr>
+            <tr><td><span class="method method-get">GET</span></td><td><code>/api/tasks/{task_key}</code></td><td><code>tasks.py</code></td><td>Fetches metadata for one <code>task_N</code> or <code>instance_id</code> (<code>404</code> if missing).</td></tr>
+            <tr><td><span class="method method-post">POST</span></td><td><code>/api/jobs</code></td><td><code>jobs.py</code></td><td>Creates disk folder layout and launches background job (<code>201 Created</code>). Accepts multi-tool, context/output, temp, thinking, shell timeout, extra instructions, tunnel, and verify flags.</td></tr>
+            <tr><td><span class="method method-get">GET</span></td><td><code>/api/jobs</code></td><td><code>jobs.py</code></td><td>Lists all persisted jobs under <code>jobs/</code> newest-first, returning <code>jobs_root</code>, <code>total</code>, <code>items[]</code>.</td></tr>
+            <tr><td><span class="method method-get">GET</span></td><td><code>/api/jobs/{job_id}</code></td><td><code>jobs.py</code></td><td>Returns full <code>JobManifest</code> + task records (<code>400</code> invalid segment, <code>404</code> missing).</td></tr>
+            <tr><td><span class="method method-post">POST</span></td><td><code>/api/jobs/{job_id}/stop</code></td><td><code>jobs.py</code></td><td>Cancels active job (or stale <code>QUEUED</code>/<code>RUNNING</code> job) cooperatively and closes active HTTP client.</td></tr>
+            <tr><td><span class="method method-post">POST</span></td><td><code>/api/jobs/{job_id}/rerun</code></td><td><code>jobs.py</code></td><td>Clones and launches all tasks (or only failed tasks when <code>{"failed_only": true}</code>), returning <code>201</code>.</td></tr>
+            <tr><td><span class="method method-delete">DELETE</span></td><td><code>/api/jobs/{job_id}</code></td><td><code>jobs.py</code></td><td>Deletes finished job directory from disk (<code>409 Conflict</code> while <code>QUEUED</code> or <code>RUNNING</code>).</td></tr>
+            <tr><td><span class="method method-get">GET</span></td><td><code>/api/jobs/{job_id}/tasks/{task_folder}/patch</code></td><td><code>jobs.py</code></td><td>Downloads <code>patch.diff</code> as <code>text/plain</code> attachment (<code>Content-Disposition: attachment</code>).</td></tr>
+            <tr><td><span class="method method-get">GET</span></td><td><code>/api/jobs/{job_id}/tasks/{task_folder}/steps</code></td><td><code>jobs.py</code></td><td>Returns all persisted <code>step_*.json</code> files ordered by step index plus <code>task_dir</code>.</td></tr>
+            <tr><td><span class="method method-get">GET</span></td><td><code>/api/jobs/{job_id}/tasks/{task_folder}/steps/{step_index}</code></td><td><code>jobs.py</code></td><td>Returns exact <code>step_XXXX.json</code> payload from disk (<code>404</code> if missing).</td></tr>
+            <tr><td><span class="method method-sse">SSE</span></td><td><code>/api/jobs/{job_id}/stream</code></td><td><code>jobs.py</code></td><td>Streams initial <code>job_status</code> snapshot then live <code>step</code>, <code>task_status</code>, <code>job_status</code>, and 1s <code>ping</code> events from <code>LiveEventBus</code>.</td></tr>
+            <tr><td><span class="method method-get">GET</span></td><td><code>/api/llm/config</code></td><td><code>llm.py</code></td><td>Returns current <code>LLMConfigDTO</code> loaded from <code>.env</code> and process env.</td></tr>
+            <tr><td><span class="method method-put">PUT</span></td><td><code>/api/llm/config</code></td><td><code>llm.py</code></td><td>Persists updated <code>LLMConfigDTO</code> to <code>.env</code> (preserving comments) and live <code>os.environ</code>.</td></tr>
+            <tr><td><span class="method method-get">GET</span></td><td><code>/api/llm/status</code></td><td><code>llm.py</code></td><td>Checks TCP tunnel port, <code>/v1/models</code> reachability, and optional SSH probe (<code>?probe_remote=true</code>) for tmux, GPUs, and loading progress.</td></tr>
+            <tr><td><span class="method method-post">POST</span></td><td><code>/api/llm/tunnel/start</code> &amp; <code>/stop</code></td><td><code>llm.py</code></td><td>Starts (reusing existing port or cleaning stuck ssh.exe) or stops managed local SSH port-forward.</td></tr>
+            <tr><td><span class="method method-post">POST</span></td><td><code>/api/llm/remote/start</code> &amp; <code>/stop</code></td><td><code>llm.py</code></td><td>Runs <code>scripts/start_vllm_31b.sh [gpu_id]</code> or <code>scripts/stop_vllm_31b.sh</code> in tmux over SSH.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="schemas">3. Key Request / Response Schemas (<code>src/api/schemas.py</code>)</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Schema</th><th>Key Fields &amp; Validation Bounds</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>CreateJobRequest</code></td><td><code>name</code>, <code>tasks[]</code> (min 1), <code>max_steps</code> (1–100, default 25), <code>mode</code> (<code>native|text_react</code>), <code>max_tool_calls_per_step</code> (1–16, default 8), <code>parallel_read_tools</code> (True), optional <code>max_context_tokens</code> (1024–262144), <code>max_output_tokens</code> (128–65536), <code>temperature</code> (0.0–2.0), <code>enable_thinking</code>, <code>shell_timeout_s</code> (5–300, default 30), <code>extra_system_instructions</code> (&le;4000 chars), <code>use_tunnel</code>, <code>verify_tests</code>.</td></tr>
+            <tr><td><code>LLMConfigDTO</code></td><td>24 declarative fields covering <code>llm_mode</code>, client settings, vLLM serving flags (<code>vllm_host</code>, <code>vllm_port</code>, <code>vllm_max_model_len</code>, <code>vllm_gpu_memory_utilization</code>, <code>vllm_gpu_id</code>, <code>vllm_tmux_session</code>, <code>vllm_idle_timeout_seconds</code>), SSH/remote paths, and tunnel ports.</td></tr>
+            <tr><td><code>LLMStatusResponse</code></td><td><code>llm_mode</code>, <code>llm_base_url</code>, <code>tunnel_managed</code>, <code>tunnel_running</code>, <code>tunnel_url</code>, <code>local_port_open</code>, <code>llm_reachable</code>, <code>served_models[]</code>, <code>remote_tmux_active</code>, <code>gpu_summary</code>, <code>gpus: GPUInfo[]</code>, <code>last_probe_age_s</code>, <code>loading_progress: ModelLoadingProgress</code>, <code>error</code>.</td></tr>
+            <tr><td><code>ModelLoadingProgress</code></td><td><code>stage</code> (<code>idle | starting | loading_weights | kv_cache | cuda_graphs | ready | error</code>), <code>label</code>, <code>percent</code>, <code>detail</code>, <code>eta</code>, <code>log_tail</code>.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="llm-service">4. <code>RemoteLLMService</code>, <code>DotenvConfigStore</code> &amp; <code>vllm_log_parser</code></h2>
+      <ul>
+        <li><strong><code>DotenvConfigStore</code> (<code>src/api/config_store.py</code>):</strong> Single declarative table (<code>_ENV_FIELD_SPECS</code>) mapping all 24 <code>.env</code> keys to <code>LLMConfigDTO</code> fields with fallback keys (e.g. <code>TUNNEL_*_PORT &rarr; VLLM_PORT</code>). Preserves comments, blank lines, and unrelated keys when saving updates, and mirrors changes straight into <code>os.environ</code>.</li>
+        <li><strong><code>RemoteLLMService</code> (<code>src/api/llm_service.py</code>):</strong> Facade isolating <code>EndpointHealthProbe</code> (DIP protocol for <code>/models</code> checks), <code>CommandRunner</code> (injectable SSH runner), managed <code>SSHTunnel</code>, and cached remote telemetry. In <code>remote_vllm</code> mode, refuses to probe local tunnel URL if port is closed (fast actionable error).</li>
+        <li><strong><code>vllm_log_parser.py</code>:</strong> Pure regex parsers converting remote <code>vllm_server.log</code> tail into structured startup stages (collapsing noisy tqdm progress frames, extracting shard loading % and ETA, detecting KV cache profiling, CUDA graph capture %, OOM/traceback errors, and idle-watchdog auto-stops) plus 4- or 5-column <code>nvidia-smi</code> CSV parsing into <code>GPUInfo[]</code>.</li>
+      </ul>
+
+      <h2 id="frontend">5. React 19 Web Portal Architecture (<code>frontend/</code>)</h2>
+      <p>
+        Zero-bloat TypeScript SPA built with React 19, Vite 6, and custom CSS glassmorphism styling
+        (<code>frontend/src/styles/glass.css</code>) — zero heavy UI component libraries.
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Path</th><th>Role</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>frontend/src/App.tsx</code></td><td>Top-level state shell managing active view, task catalog, 4s job polling, 12s background LLM health polling (paused on LLM view), and view transitions.</td></tr>
+            <tr><td><code>frontend/src/api/client.ts</code></td><td>Typed <code>apiClient</code> wrapping all REST endpoints plus <code>subscribeJobStream()</code> EventSource helper for live SSE events.</td></tr>
+            <tr><td><code>frontend/src/components/Sidebar.tsx</code></td><td>Glass sidebar displaying task/job/live counters and clickable live LLM Mode / Endpoint / SSH Tunnel / served model badge footer.</td></tr>
+            <tr><td><code>frontend/src/components/PatchDiffViewer.tsx</code> + <code>utils/diffParser.ts</code></td><td>Parses unified git diffs into syntax-highlighted file hunks with add/remove line counts, expand/collapse controls, copy button, and <code>patch.diff</code> download link.</td></tr>
+            <tr><td><code>frontend/src/components/llm/*</code></td><td>Modularized <code>LLMConfigForm.tsx</code>, <code>ModelReadinessPanel.tsx</code> (stage progress bar, ETA, GPU cards, collapsible log tail), and <code>shared.tsx</code>.</td></tr>
+            <tr><td><code>frontend/src/components/CopyButton.tsx</code> &amp; <code>StatusBadge.tsx</code></td><td>Reusable clipboard copy control and semantic status pills.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="views">6. Detailed Guide to the 4 Portal Views</h2>
+      <div class="grid">
+        <div class="card">
+          <h3>1. Tasks &amp; Job Builder (<code>TaskLauncherView.tsx</code>)</h3>
+          <p>Search/filter catalog tasks by key, instance ID, repo, or local-snapshot readiness, with detail preview modal. Add custom local workspace tasks with live <strong>Validate</strong> path/git check and prompt templates. Full job controls: max steps (15/25/40/60 presets), prompt mode, <strong>Max Tools / Step</strong> (1–16) &amp; parallel read toggle, context/output token presets with live effective budget readout, advanced temp/thinking/timeout/extra instructions, auto-tunnel, and pytest verification toggle.</p>
+        </div>
+        <div class="card">
+          <h3>2. Jobs &amp; Disk Folders (<code>JobsView.tsx</code>)</h3>
+          <p>Search and filter jobs (<code>ALL</code>, <code>ACTIVE</code>, <code>COMPLETED</code>, <code>FAILED</code>, <code>CANCELLED</code>) with aggregate pass/fail/step/token/duration stats. Supports <strong>Stop</strong>, <strong>Rerun</strong>, <strong>Retry N Failed</strong>, confirmed <strong>Delete</strong>, and drill-down detail view showing progress bar, per-task expandable final answer + pytest output, and embedded <code>PatchDiffViewer</code> with download links.</p>
+        </div>
+        <div class="card">
+          <h3>3. Step Observability (<code>ObservabilityView.tsx</code>)</h3>
+          <p>Combines persisted <code>step_*.json</code> polling (2.5s while active) with live SSE streaming (<code>● SSE Live</code>). Features auto-follow toggle, step filters (<code>All</code>, <code>Errors</code>, <code>Edits/Shell</code>), multi-tool batch badges (<code>N tools · parallel/sequential</code>), Prev/Next navigation, and 5 inspector tabs: <strong>Tool Calls</strong> (batch wall vs sum ms, guard status, args/error/output), <strong>Prompt to LLM</strong> (collapsible L1/L2, tool_calls breakdown, schemas), <strong>Memory Snapshot</strong> (before/after counts, pinned files, working memory, Tier 2 JSON), <strong>LLM Response &amp; Thinking</strong> (reasoning trace, usage, TTFT), and <strong>Raw Step JSON</strong>.</p>
+        </div>
+        <div class="card">
+          <h3>4. LLM &amp; Config (<code>RemoteLLMView.tsx</code>)</h3>
+          <p>Switches seamlessly between <code>remote_vllm</code> and <code>openai_compatible</code> modes, edits and saves all 24 <code>.env</code> fields with dirty-state tracking and API key show/hide toggle, controls <code>Start/Stop vLLM</code> (with optional GPU ID override) and <code>Start/Stop Tunnel</code>, and displays live <code>ModelReadinessPanel</code> with weight-loading %, ETA, GPU VRAM/util cards, and auto-monitoring toggle.</p>
+        </div>
+      </div>
+
+      <h2 id="launch">7. Running &amp; Developing the Portal</h2>
+      <pre><code># 1. Install Python &amp; frontend dependencies and build SPA bundle
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+npm --prefix frontend install
+npm --prefix frontend run build
+
+# 2. Launch unified FastAPI + React Portal server (http://127.0.0.1:8080)
+.\.venv\Scripts\python.exe -m src.api --host 127.0.0.1 --port 8080
+
+# Optional: Frontend hot-reload dev mode (two terminals; Vite proxies /api -&gt; :8080)
+.\.venv\Scripts\python.exe -m src.api
+npm --prefix frontend run dev</code></pre>
+    </main>
+  </div>
+</body>
+</html>

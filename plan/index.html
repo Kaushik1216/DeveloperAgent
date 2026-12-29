@@ -24,13 +24,16 @@
       <div class="nav-section">Cross Links</div>
       <ul class="nav-list">
         <li><a href="../docs/index.html">Architecture Docs</a></li>
+        <li><a href="../docs/docker-sandbox.html">Docker Sandbox Docs</a></li>
+        <li><a href="../docs/observability-and-jobs.html">Observability &amp; Jobs Docs</a></li>
+        <li><a href="../docs/api-and-portal.html">FastAPI &amp; Portal Docs</a></li>
         <li><a href="../eval-data/index.html">Eval Data Registry</a></li>
       </ul>
     </aside>
 
     <main class="main">
       <div class="breadcrumbs">Plan / Master Roadmap</div>
-      <h1>Master Implementation Plan <span class="badge badge-done">Core Agent Built</span></h1>
+      <h1>Master Implementation Plan <span class="badge badge-done">Full Platform Built</span></h1>
       <p class="lead">
         Tracks completed milestones, active tasks, open architectural decisions, and phased build order
         for our zero-framework Developer Agent.
@@ -96,6 +99,21 @@
             <td><a href="../eval-data/index.html">eval-data/index.html</a></td>
             <td><span class="badge badge-done">Done</span></td>
           </tr>
+          <tr>
+            <td>Add Docker A/B sandbox, package auto-sync, &amp; Python 3.13 shims</td>
+            <td><code>docker/</code>, <code>src/eval/docker_sandbox.py</code>, <code>src/tools/docker_tools.py</code></td>
+            <td><span class="badge badge-done">Done</span></td>
+          </tr>
+          <tr>
+            <td>Add multi-tool parallel read batching, Verification Gate, &amp; baseline/post full-repo test suite hook</td>
+            <td><code>src/agent/loop.py</code>, <code>src/prompt/builder.py</code>, <code>src/memory/manager.py</code></td>
+            <td><span class="badge badge-done">Done</span></td>
+          </tr>
+          <tr>
+            <td>Build Observability, Jobs, FastAPI REST+SSE backend, &amp; React 19 Glass Web Portal</td>
+            <td><code>src/observability/</code>, <code>src/jobs/</code>, <code>src/api/</code>, <code>frontend/</code></td>
+            <td><span class="badge badge-done">Done</span></td>
+          </tr>
         </tbody>
       </table>
 
@@ -137,8 +155,8 @@
           </tr>
           <tr>
             <td>Phase 5</td>
-            <td>Evaluation harness implementation complete; baseline benchmark run against remote dataset pending</td>
-            <td><a href="evaluation-harness.html">Evaluation Harness</a></td>
+            <td>Evaluation harness + Docker sandbox + Web Portal + Observability implemented; full baseline benchmark sweep pending</td>
+            <td><a href="evaluation-harness.html">Evaluation Harness</a>, <a href="../docs/api-and-portal.html">Portal</a></td>
             <td><span class="badge badge-pending">EVL-4 Pending</span></td>
           </tr>
         </tbody>

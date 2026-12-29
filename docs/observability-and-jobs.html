@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Observability &amp; Jobs — Developer Agent Docs</title>
+  <link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="brand">Developer Agent</div>
+      <div class="brand-sub">Zero-Framework Engineering Docs</div>
+      <div class="nav-section">Core Architecture</div>
+      <ul class="nav-list">
+        <li><a href="index.html">Architecture Overview</a></li>
+        <li><a href="llm-client.html">Remote LLM Client</a></li>
+        <li><a href="react-loop.html">ReAct Loop &amp; State</a></li>
+        <li><a href="prompt-builder.html">Prompt Builder</a></li>
+        <li><a href="memory-management.html">Memory Management</a></li>
+        <li><a href="tools-execution.html">Tools &amp; Sandbox</a></li>
+      </ul>
+      <div class="nav-section">Evaluation &amp; Runtime</div>
+      <ul class="nav-list">
+        <li><a href="evaluation-harness.html">Evaluation Harness</a></li>
+        <li><a href="docker-sandbox.html">Docker Sandbox</a></li>
+      </ul>
+      <div class="nav-section">Platform &amp; UI</div>
+      <ul class="nav-list">
+        <li><a href="observability-and-jobs.html" class="active">Observability &amp; Jobs</a></li>
+        <li><a href="api-and-portal.html">FastAPI &amp; Web Portal</a></li>
+      </ul>
+      <div class="nav-section">Cross Links</div>
+      <ul class="nav-list">
+        <li><a href="../plan/index.html">Master Roadmap</a></li>
+        <li><a href="../eval-data/index.html">Eval Data Registry</a></li>
+      </ul>
+    </aside>
+
+    <main class="main">
+      <div class="breadcrumbs"><a href="index.html">Docs</a> / Observability &amp; Jobs</div>
+      <h1>Observability &amp; Background Job Execution <span class="badge badge-done">Implemented</span></h1>
+      <p class="lead">
+        Deep per-step trace capture (<code>src/observability/</code>) paired with a disk-backed asynchronous job
+        orchestrator (<code>src/jobs/</code>). Every step writes a complete JSON snapshot atomically to disk and
+        broadcasts live updates over a thread-safe pub/sub bus without coupling <code>ReactAgent</code> to FastAPI
+        or filesystem layout.
+      </p>
+
+      <div class="meta-grid">
+        <div class="meta-card"><div class="meta-label">Packages</div><div class="meta-value">observability / jobs</div></div>
+        <div class="meta-card"><div class="meta-label">Worker Pool</div><div class="meta-value">ThreadPool (max_workers=2)</div></div>
+        <div class="meta-card"><div class="meta-label">SSE Queue Cap</div><div class="meta-value">256 msgs / subscriber</div></div>
+        <div class="meta-card"><div class="meta-label">Atomic Retries</div><div class="meta-value">10 (WinError 5 / 32)</div></div>
+        <div class="meta-card"><div class="meta-label">Storage Root</div><div class="meta-value">jobs/&lt;job_id&gt;/</div></div>
+      </div>
+
+      <nav class="toc" aria-label="On this page">
+        <div class="toc-title">On This Page</div>
+        <ul class="toc-list">
+          <li><a href="#disk-layout">1. On-Disk Job &amp; Trace Layout</a></li>
+          <li><a href="#trace-schema">2. StepTraceEvent Schema &amp; Sinks</a></li>
+          <li><a href="#event-bus">3. Thread-Safe LiveEventBus</a></li>
+          <li><a href="#storage">4. JobDiskStore &amp; Windows/OneDrive Atomic Writes</a></li>
+          <li><a href="#catalog">5. TaskCatalogService &amp; Caching</a></li>
+          <li><a href="#job-manager">6. JobManager Lifecycle (Create, Run, Cancel, Rerun)</a></li>
+          <li><a href="#modes">7. Execution Modes: Local Workspace (A) vs Docker Benchmark (B)</a></li>
+          <li><a href="#job-agent-defaults">8. Agent Defaults Injected by JobManager</a></li>
+          <li><a href="#contracts">9. Module &amp; Class Contracts</a></li>
+        </ul>
+      </nav>
+
+      <h2 id="disk-layout">1. On-Disk Job &amp; Trace Layout</h2>
+      <pre><code>jobs/
+└── job-20261219-141913-2f0aa2/
+    ├── job.json                        # JobManifest (settings, status, timestamps, task list)
+    └── task_1__fastapi_15661/          # sanitized single-segment task folder
+        ├── task.json                   # TaskRunRecord (outcome, tokens, patch, verification, test_observability)
+        ├── patch.diff                  # LF-normalized unified git diff (Mode A &amp; Mode B)
+        ├── raw_trajectory.jsonl        # Append-only raw TrajectoryStore log (full untruncated outputs)
+        ├── baseline_tests.json         # Full-repo pytest baseline report before step 1
+        ├── post_tests.json             # Full-repo pytest post-edit report + diff vs baseline
+        ├── step_0001.json              # Complete StepTraceEvent for step 1
+        ├── step_0002.json              # Complete StepTraceEvent for step 2
+        └── ...</code></pre>
+
+      <h2 id="trace-schema">2. <code>StepTraceEvent</code> Schema &amp; Sinks (<code>src/observability/</code>)</h2>
+      <p>
+        Every step emitted by <code>ReactAgent</code> captures the complete internal state before and after LLM
+        inference and tool execution:
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Field / Sub-Model</th><th>Contents</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Top-level <code>StepTraceEvent</code></td><td><code>job_id</code>, <code>task_id</code>, <code>step_index</code>, <code>timestamp_utc</code>, <code>action_kind</code> (<code>tool_calls</code>, <code>final_answer</code>, <code>parse_error</code>, <code>verification_gate</code>, <code>full_test_suite</code>, <code>stall</code>, <code>llm_error</code>), <code>status</code>, <code>execution_mode</code> (<code>single|parallel|sequential</code>), <code>batch_duration_ms</code>, <code>parse_error</code>, <code>token_totals</code>.</td></tr>
+            <tr><td><code>PromptTrace</code></td><td>Exact <code>messages[]</code> and <code>tools[]</code> sent to the LLM, <code>estimated_tokens</code>, <code>input_budget</code>, <code>compactions_triggered</code>, <code>within_budget</code>.</td></tr>
+            <tr><td><code>MemoryTrace</code> (before &amp; after)</td><td><code>working_memory_text</code>, <code>active_turns[]</code> (with <code>evicted</code> flag), <code>total_raw_turns</code>, <code>compacted_turn_count</code>, <code>modified_files</code>, <code>inspected_files</code>, <code>recent_failures</code>.</td></tr>
+            <tr><td><code>LLMResponseTrace</code></td><td><code>content</code>, <code>reasoning_content</code>, raw <code>tool_calls[]</code> (with <code>arguments_raw</code> &amp; <code>parse_error</code>), <code>finish_reason</code>, <code>usage</code>, <code>latency_ms</code>, <code>ttft_ms</code>.</td></tr>
+            <tr><td><code>ToolExecutionTrace[]</code></td><td>Per call: <code>tool_name</code>, <code>tool_call_id</code>, <code>arguments</code>, <code>success</code>, <code>output</code>, <code>error</code>, <code>metadata</code>, <code>duration_ms</code>, <code>loop_decision</code> (<code>ok|nudge|stall|skipped</code>), <code>loop_nudge</code>.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3><code>StepTraceSink</code> Protocol &amp; Implementations</h3>
+      <ul>
+        <li><code>DiskStepTraceSink(task_dir)</code> — writes formatted JSON atomically to <code>step_XXXX.json</code> (zero-padded 4 digits) using <code>atomic_write_text()</code>.</li>
+        <li><code>EventBusStepSink(bus, job_id)</code> — publishes event type <code>"step"</code> with <code>event.to_dict()</code> onto <code>LiveEventBus</code>.</li>
+        <li><code>CompositeTraceSink(sinks)</code> — fans out every step event in order (<code>JobManager</code> pairs <code>[DiskStepTraceSink, EventBusStepSink]</code>).</li>
+      </ul>
+
+      <h2 id="event-bus">3. Thread-Safe <code>LiveEventBus</code></h2>
+      <p>
+        Coordinates producer agent worker threads with async FastAPI SSE consumers safely:
+      </p>
+      <ul>
+        <li>Protected by <code>threading.Lock()</code>; keys subscriber lists by <code>job_id</code>.</li>
+        <li>Each subscriber gets a bounded <code>queue.Queue(maxsize=256)</code>.</li>
+        <li><strong>Non-Blocking Backpressure:</strong> If a slow consumer fills its queue, <code>publish()</code> drops the oldest queued event rather than ever stalling an active agent thread.</li>
+        <li><code>unsubscribe()</code> cleans up empty job lists automatically on client disconnect to prevent memory leaks.</li>
+        <li>Event types published across the system: <code>"job_status"</code>, <code>"task_status"</code>, <code>"step"</code> (plus <code>"ping"</code> keepalive from FastAPI SSE generator every 1s).</li>
+      </ul>
+
+      <h2 id="storage">4. <code>JobDiskStore</code> &amp; Windows/OneDrive Atomic Writes (<code>src/jobs/storage.py</code>)</h2>
+      <p>
+        All JSON and diff files go through <code>atomic_write_text(target, content, *, newline=None, max_attempts=10)</code>:
+      </p>
+      <ul>
+        <li>Writes to a <strong>unique temp file</strong> per call (<code>.&lt;name&gt;.&lt;thread_id&gt;.&lt;uuid8&gt;.tmp</code>) so concurrent writers never collide.</li>
+        <li>Retries <code>os.replace(tmp, target)</code> with exponential backoff (<code>0.02s &rarr; 0.25s</code>) on <code>PermissionError</code> and Windows <code>WinError 5</code> (Access Denied) / <code>WinError 32</code> (Sharing Violation) caused by OneDrive sync or antivirus scans.</li>
+        <li>Falls back to a direct write after exhausting retries so transient file locks never crash a live worker thread, and always cleans up the temp file in <code>finally</code>.</li>
+      </ul>
+      <p>
+        <code>JobDiskStore</code> validates every path segment via <code>_safe_child()</code> (rejecting <code>/</code>,
+        <code>\</code>, <code>.</code>, <code>..</code>, and canonical root escapes) and sanitizes names using
+        <code>sanitize_segment()</code>. <code>list_jobs()</code> sorts newest-first by <code>created_at</code> and
+        skips corrupt/partial external folders safely.
+      </p>
+
+      <h2 id="catalog">5. <code>TaskCatalogService</code> &amp; Caching (<code>src/jobs/catalog.py</code>)</h2>
+      <p>
+        Merges <code>eval-data/task_id_map.json</code> (<code>task_N &rarr; instance_id</code>) with optional local
+        <code>eval-data/dataset/tasks.jsonl</code> and snapshot presence checks:
+      </p>
+      <ul>
+        <li><strong>mtime/size File Caching:</strong> Caches parsed ID map and <code>EvalTask</code> lookup dictionary keyed by <code>(st_mtime_ns, st_size)</code> under a lock — O(1) lookups with automatic invalidation when files change.</li>
+        <li><strong>Repo Prefix Inference:</strong> Falls back to <code>_REPO_PREFIX_MAP</code> (<code>fastapi</code>, <code>requests</code>, <code>rich</code>, <code>httpx</code>) when full <code>tasks.jsonl</code> is not downloaded locally.</li>
+        <li><strong>Snapshot Detection:</strong> Flags <code>has_local_snapshot=True</code> when either <code>&lt;instance_id&gt;.tgz</code>/<code>.tar.gz</code> or a matching repo directory exists under <code>eval-data/dataset/snapshots/</code>.</li>
+      </ul>
+
+      <h2 id="job-manager">6. <code>JobManager</code> Lifecycle (<code>src/jobs/executor.py</code>)</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Method / Action</th><th>Behavior</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>create_and_start_job(...)</code></td><td>Generates <code>job-YYYYMMDD-HHMMSS-&lt;hex6&gt;</code>, creates unique <code>task_folder</code> layout (<code>&lt;task_key&gt;__&lt;instance_id&gt;</code>), persists initial <code>job.json</code> + <code>task.json</code>, registers <code>cancel_event</code>, submits <code>_run_job</code> to <code>ThreadPoolExecutor</code>, and attaches <code>_log_worker_failure</code> done-callback so uncaught crashes are logged.</td></tr>
+            <tr><td><code>_run_job(...)</code></td><td>Opens optional <code>SSHTunnel</code> (skipped when <code>LLM_MODE=openai_compatible</code>), creates one shared LLM client per job, runs tasks sequentially, tracks <code>cancel_event</code>, and transitions final job status to <code>COMPLETED</code>, <code>PARTIAL_FAILED</code>, <code>FAILED</code>, or <code>CANCELLED</code>.</td></tr>
+            <tr><td><code>cancel_job(job_id)</code></td><td>Sets cooperative <code>cancel_event</code>, closes the active HTTP client socket to unblock streaming reads immediately, marks <code>PENDING</code>/<code>RUNNING</code> tasks <code>FAILED/CANCELLED</code>, and broadcasts SSE status updates. Works on stale jobs even after server restart.</td></tr>
+            <tr><td><code>rerun_job(job_id, failed_only=False)</code></td><td>Clones every config knob and task list (or only <code>FAILED</code> tasks when <code>failed_only=True</code>) into a brand-new job with <code>"(rerun)"</code> or <code>"(retry failed)"</code> suffix.</td></tr>
+            <tr><td><code>shutdown()</code></td><td>Calls <code>executor.shutdown(wait=False, cancel_futures=False)</code> cleanly during FastAPI lifespan teardown.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="modes">7. Execution Modes: Local Workspace (A) vs Docker Benchmark (B)</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Aspect</th><th>Mode A — Local Workspace Task</th><th>Mode B — Docker Benchmark Task</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><strong>Trigger</strong></td><td><code>task_input.workspace_path</code> is provided.</td><td><code>workspace_path</code> is omitted / <code>None</code> (catalog task).</td></tr>
+            <tr><td><strong>Execution Host</strong></td><td>Directly inside the user-supplied local repo directory via <code>WorkspaceSandbox</code>.</td><td>Inside an ephemeral Docker container (<code>use_docker=True</code>) via <code>DockerCLIExecutor</code>.</td></tr>
+            <tr><td><strong>Patch Capture</strong></td><td><code>git diff --binary HEAD</code> (or <code>git diff --binary</code> if no HEAD), non-mutating. Saved to <code>patch.diff</code> if non-empty.</td><td><code>git add -N . &amp;&amp; git diff --binary</code> inside Container A, saved to <code>patch.diff</code>. Also syncs newly installed packages.</td></tr>
+            <tr><td><strong>Verification</strong></td><td>Agent-phase Verification Gate + baseline/post full-repo pytest hook.</td><td>Same agent-phase hooks <strong>plus</strong> optional Container B ground-truth <code>test_patch</code> verification (when <code>verify_tests=True</code>; output capped to 4000 bytes).</td></tr>
+            <tr><td><strong>Task Pass Criterion</strong></td><td><code>state.status == COMPLETED</code>.</td><td>When <code>verify_tests=True</code>: <code>verification.passed</code> overrides agent completion status.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="job-agent-defaults">8. Agent Defaults Injected by <code>JobManager._build_agent_config()</code></h2>
+      <p>
+        Every job launched through the portal runs with strict quality gates enabled automatically:
+      </p>
+      <ul>
+        <li><code>require_verification_before_finish = True</code> (<code>max_verification_nudges = 3</code>)</li>
+        <li><code>run_baseline_before_loop = True</code></li>
+        <li><code>run_full_test_suite_on_finish = True</code> (<code>max_full_suite_retries = 3</code>, <code>full_test_timeout_s = 120</code>)</li>
+        <li><code>test_artifacts_dir = tdir</code> (writes <code>baseline_tests.json</code> and <code>post_tests.json</code> inside each task folder)</li>
+        <li><code>max_tool_calls_per_step</code> clamped to <code>1..16</code> (default <code>8</code>); <code>parallel_read_tools</code> default <code>True</code>.</li>
+        <li>Per-job overrides (<code>max_context_tokens</code>, <code>max_output_tokens</code>, <code>temperature</code>, <code>enable_thinking</code>) are applied directly onto both <code>llm_client.config</code> and <code>PromptConfig</code>.</li>
+      </ul>
+
+      <h2 id="contracts">9. Module &amp; Class Contracts</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>File</th><th>Primary Symbols</th><th>Responsibility</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>src/observability/models.py</code></td><td><code>PromptTrace</code>, <code>MemoryTrace</code>, <code>LLMResponseTrace</code>, <code>ToolExecutionTrace</code>, <code>StepTraceEvent</code></td><td>Frozen JSON-serializable trace records covering every internal facet of a ReAct step.</td></tr>
+            <tr><td><code>src/observability/sink.py</code></td><td><code>StepTraceSink</code>, <code>DiskStepTraceSink</code>, <code>LiveEventBus</code>, <code>EventBusStepSink</code>, <code>CompositeTraceSink</code></td><td>DIP sink protocol, atomic JSON writer, thread-safe SSE pub/sub bus, and fan-out adapter.</td></tr>
+            <tr><td><code>src/jobs/models.py</code></td><td><code>JobStatus</code>, <code>TaskRunStatus</code>, <code>CatalogTask</code>, <code>JobTaskInput</code>, <code>TaskRunRecord</code>, <code>JobManifest</code></td><td>Typed job/task lifecycle enums and JSON serialization models.</td></tr>
+            <tr><td><code>src/jobs/storage.py</code></td><td><code>atomic_write_text</code>, <code>sanitize_segment</code>, <code>JobDiskStore</code></td><td>Windows/OneDrive-resilient atomic writes and path-confined <code>jobs/</code> directory operations.</td></tr>
+            <tr><td><code>src/jobs/catalog.py</code></td><td><code>TaskCatalogService</code>, <code>infer_repo_from_instance_id</code></td><td>Searchable, mtime-cached catalog over <code>task_id_map.json</code> and local dataset.</td></tr>
+            <tr><td><code>src/jobs/executor.py</code></td><td><code>JobManager</code>, <code>ManagedLLMClient</code></td><td>Async worker pool executing Mode A/B jobs with cancellation, rerun, patch capture, and live tracing.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </main>
+  </div>
+</body>
+</html>
