@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>ReAct Loop &amp; State — Docs</title>
+  <title>ReAct Loop &amp; State Machine — Developer Agent Docs</title>
   <link rel="stylesheet" href="../assets/style.css">
 </head>
 <body>
@@ -11,7 +11,7 @@
     <aside class="sidebar">
       <div class="brand">Developer Agent</div>
       <div class="brand-sub">Zero-Framework Engineering Docs</div>
-      <div class="nav-section">Documentation</div>
+      <div class="nav-section">Core Architecture</div>
       <ul class="nav-list">
         <li><a href="index.html">Architecture Overview</a></li>
         <li><a href="llm-client.html">Remote LLM Client</a></li>
@@ -19,13 +19,22 @@
         <li><a href="prompt-builder.html">Prompt Builder</a></li>
         <li><a href="memory-management.html">Memory Management</a></li>
         <li><a href="tools-execution.html">Tools &amp; Sandbox</a></li>
+      </ul>
+      <div class="nav-section">Evaluation &amp; Runtime</div>
+      <ul class="nav-list">
         <li><a href="evaluation-harness.html">Evaluation Harness</a></li>
         <li><a href="docker-sandbox.html">Docker Sandbox</a></li>
+      </ul>
+      <div class="nav-section">Platform &amp; UI</div>
+      <ul class="nav-list">
+        <li><a href="observability-and-jobs.html">Observability &amp; Jobs</a></li>
+        <li><a href="api-and-portal.html">FastAPI &amp; Web Portal</a></li>
       </ul>
       <div class="nav-section">Cross Links</div>
       <ul class="nav-list">
         <li><a href="../plan/react-loop.html">Component Plan &rarr;</a></li>
         <li><a href="../plan/index.html">Master Roadmap</a></li>
+        <li><a href="../eval-data/index.html">Eval Data Registry</a></li>
       </ul>
     </aside>
 
@@ -33,11 +42,365 @@
       <div class="breadcrumbs"><a href="index.html">Docs</a> / ReAct Loop &amp; State</div>
       <h1>ReAct Loop &amp; State Machine <span class="badge badge-done">Implemented</span></h1>
       <p class="lead">
-        Deterministic Think &rarr; Parse &rarr; Guard &rarr; Act &rarr; Observe execution engine in
-        <code>src/agent/</code> with explicit serializable state, dual-mode action parsing, and repeat/oscillation guards.
+        Deterministic <strong>Think &rarr; Parse &rarr; Guard &rarr; Act &rarr; Verify &rarr; Observe</strong> execution engine
+        in <code>src/agent/</code>. Features explicit serializable state with cooperative cancellation, dual-mode
+        action parsing (native, XML tag, and fenced JSON), multi-tool batch execution with parallel read-only dispatch,
+        sliding-window + oscillation loop guards, multi-round context-overflow compaction recovery, a Verification Gate
+        that enforces pre-existing repo tests, and a baseline-aware full-repository regression test suite hook with
+        structured JSON diff observability.
       </p>
 
-      <h2>High-Level Sequence Diagram</h2>
+      <div class="meta-grid">
+        <div class="meta-card"><div class="meta-label">Package</div><div class="meta-value">src/agent/</div></div>
+        <div class="meta-card"><div class="meta-label">Modules</div><div class="meta-value">5 core + CLI</div></div>
+        <div class="meta-card"><div class="meta-label">Terminal States</div><div class="meta-value">5 (incl. CANCELLED)</div></div>
+        <div class="meta-card"><div class="meta-label">Max Tools / Step</div><div class="meta-value">8 default (1–16)</div></div>
+        <div class="meta-card"><div class="meta-label">Unit Tests</div><div class="meta-value">tests/test_agent.py (20)</div></div>
+      </div>
+
+      <nav class="toc" aria-label="On this page">
+        <div class="toc-title">On This Page</div>
+        <ul class="toc-list">
+          <li><a href="#lifecycle">1. End-to-End Turn Lifecycle</a></li>
+          <li><a href="#config">2. AgentConfig &amp; LoopGuardConfig Reference</a></li>
+          <li><a href="#state">3. AgentState, Statuses &amp; JSONL Replay</a></li>
+          <li><a href="#parser">4. Dual-Mode ActionParser</a></li>
+          <li><a href="#batching">5. Multi-Tool Batching &amp; Parallel Read Execution</a></li>
+          <li><a href="#guard">6. LoopDetector &amp; Per-File History Reset</a></li>
+          <li><a href="#overflow">7. Multi-Round Context Overflow Recovery</a></li>
+          <li><a href="#verification-gate">8. Verification Gate (Existing Tests Enforcement)</a></li>
+          <li><a href="#full-suite">9. Baseline &amp; Full-Repo Test Suite Hook</a></li>
+          <li><a href="#observability-hooks">10. Trace Emission &amp; Cooperative Cancellation</a></li>
+          <li><a href="#contracts">11. Module &amp; Protocol Contracts</a></li>
+          <li><a href="#cli">12. Single-Task CLI Reference</a></li>
+          <li><a href="#diagrams">13. Interactive Diagrams</a></li>
+        </ul>
+      </nav>
+
+      <h2 id="lifecycle">1. End-to-End Turn Lifecycle</h2>
+      <p>
+        <code>ReactAgent.run()</code> drives the entire task execution inside a single deterministic
+        <code>while state.status == AgentStatus.RUNNING</code> loop. Every turn executes the following exact sequence:
+      </p>
+      <ol class="step-list">
+        <li class="step-item">
+          <strong class="step-head">Step 0 — Reset Per-Run Tracking &amp; Optional Baseline Suite</strong>
+          <p>
+            Initializes <code>AgentState(status=RUNNING)</code>, attaches either caller-provided or new
+            <code>MemoryManager(task_prompt, config.memory, trajectory_path)</code>, and clears all internal tracking
+            sets (<code>_action_hash_targets</code>, <code>_last_edit_step</code>, <code>_last_test_pass_step</code>,
+            <code>_last_existing_test_pass_step</code>, <code>_last_test_fail_step</code>, <code>_created_files</code>,
+            <code>_created_scratch_files</code>, <code>_verification_nudges_used</code>, baseline/post reports, and
+            <code>_full_suite_retries_used</code>). When <code>run_baseline_before_loop=True</code>, executes the full
+            repository test suite immediately before turn 1, writes <code>baseline_tests.json</code>, populates
+            <code>state.test_observability</code>, and appends a concise baseline summary note to Tier 1
+            <code>PinnedFacts.notes</code>.
+          </p>
+        </li>
+        <li class="step-item">
+          <strong class="step-head">Step 1 — Cancellation &amp; Hard Step Budget Check</strong>
+          <p>
+            If <code>cancel_event.is_set()</code>, immediately transitions to <code>AgentStatus.CANCELLED</code> with
+            <code>failure_reason="Stopped by user."</code>. If <code>state.step_index &gt;= state.max_steps</code>,
+            transitions to <code>AgentStatus.MAX_STEPS</code>.
+          </p>
+        </li>
+        <li class="step-item">
+          <strong class="step-head">Step 2 — Pre-Flight Prompt Build &amp; Memory Before-Snapshot</strong>
+          <p>
+            Calls <code>self.prompt_builder.build(task_prompt, memory=mem, step_index, max_steps)</code> which may run
+            zero or more pre-flight compaction passes to fit within <code>input_token_budget</code>. Captures
+            <code>memory_before</code> trace only if a <code>StepTraceSink</code> is attached (zero overhead otherwise).
+          </p>
+        </li>
+        <li class="step-item">
+          <strong class="step-head">Step 3 — LLM Call with Multi-Round Overflow Recovery</strong>
+          <p>
+            Calls <code>_call_llm_with_overflow_recovery()</code>. Automatically forwards
+            <code>parallel_tool_calls=(max_tool_calls_per_step &gt; 1)</code> when the injected client accepts that
+            keyword (inspected via <code>inspect.signature</code> so minimal test doubles keep working). Re-checks
+            <code>cancel_event</code> immediately after the HTTP/SSE call returns. On unrecoverable LLM failure,
+            transitions to <code>AgentStatus.ERROR</code> and still emits an observability event with
+            <code>action_kind="llm_error"</code> so failed calls are never invisible in disk logs or UI.
+          </p>
+        </li>
+        <li class="step-item">
+          <strong class="step-head">Step 4 — Parse, Guard, Execute &amp; Record</strong>
+          <p>
+            Increments <code>state.step_index</code>, accumulates <code>response.usage</code>, <code>latency_ms</code>,
+            and <code>ttft_ms</code> into <code>state.token_totals</code>, then parses via
+            <code>ActionParser.parse(response)</code> into one of three branches:
+            <code>FINAL_ANSWER</code> (checked against Verification Gate &amp; Full-Suite Hook),
+            <code>PARSE_ERROR</code> (feedback loop up to <code>max_consecutive_parse_errors</code>), or
+            <code>TOOL_CALLS</code> (sequential <code>LoopDetector</code> check, then parallel read-only or sequential
+            mutating/mixed dispatch).
+          </p>
+        </li>
+        <li class="step-item">
+          <strong class="step-head">Step 5 — Emit Full Observability Trace Event</strong>
+          <p>
+            If <code>active_sink</code> is configured, captures <code>memory_after</code> and emits a complete
+            <code>StepTraceEvent</code> containing <code>prompt</code>, <code>memory_before</code>,
+            <code>memory_after</code>, <code>llm_response</code>, <code>tool_executions</code>,
+            <code>execution_mode</code> (<code>"single" | "parallel" | "sequential"</code>),
+            <code>batch_duration_ms</code>, and running <code>token_totals</code>. When the agent tried to emit a final
+            answer but was bounced back, <code>action_kind</code> is rewritten to <code>"full_test_suite"</code> or
+            <code>"verification_gate"</code>; when stalled, it is rewritten to <code>"stall"</code>.
+          </p>
+        </li>
+      </ol>
+
+      <h2 id="config">2. <code>AgentConfig</code> &amp; <code>LoopGuardConfig</code> Reference</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Field</th><th>Default</th><th>Scope &amp; Exact Behavior</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>max_steps</code></td><td><code>30</code></td><td>Hard upper bound on ReAct turns. Portal jobs default to <code>25</code> (configurable 1–100).</td></tr>
+            <tr><td><code>max_consecutive_parse_errors</code></td><td><code>3</code></td><td>Consecutive malformed outputs before halting as <code>ERROR</code>. Reset to <code>0</code> on any valid tool call.</td></tr>
+            <tr><td><code>max_tool_calls_per_step</code></td><td><code>8</code></td><td>Maximum tool calls executed from a single LLM turn. Overflow calls receive matched <code>ERROR: Skipped...</code> observations so every <code>tool_call_id</code> remains paired.</td></tr>
+            <tr><td><code>parallel_read_tools</code></td><td><code>True</code></td><td>When <code>True</code> and all guarded calls in a batch have <code>is_read_only=True</code> and <code>is_mutating=False</code>, dispatches via <code>ThreadPoolExecutor</code>.</td></tr>
+            <tr><td><code>require_verification_before_finish</code></td><td><code>False</code><br><span class="small-note">(Jobs: <code>True</code>)</span></td><td>Enables the Verification Gate requiring passing <strong>pre-existing</strong> repo tests after the last edit and zero leftover root scratch scripts.</td></tr>
+            <tr><td><code>max_verification_nudges</code></td><td><code>3</code></td><td>Maximum times the Verification Gate can bounce back a premature final answer before allowing completion.</td></tr>
+            <tr><td><code>run_baseline_before_loop</code></td><td><code>False</code><br><span class="small-note">(Jobs: <code>True</code>)</span></td><td>Executes the full repo pytest suite once before turn 1, persists <code>baseline_tests.json</code>, and pins summary in Tier 1 notes.</td></tr>
+            <tr><td><code>run_full_test_suite_on_finish</code></td><td><code>False</code><br><span class="small-note">(Jobs: <code>True</code>)</span></td><td>Executes the full repo test suite on task completion (after edits), diffs against baseline, and bounces new regressions back to the agent.</td></tr>
+            <tr><td><code>max_full_suite_retries</code></td><td><code>3</code></td><td>Maximum self-correction retries triggered by the full-repo regression suite hook.</td></tr>
+            <tr><td><code>full_test_command</code></td><td><code>None</code></td><td>Defaults to <code>python3 -B -m pytest -q --tb=line --no-header --continue-on-collection-errors --ignore=tests/benchmarks -o addopts=""</code>.</td></tr>
+            <tr><td><code>full_test_timeout_s</code></td><td><code>120</code></td><td>Timeout for baseline/post full-suite runs; bypasses the shorter LLM <code>shell_timeout_s</code> cap directly on container executor or temporary local override.</td></tr>
+            <tr><td><code>test_artifacts_dir</code></td><td><code>None</code></td><td>Directory where <code>baseline_tests.json</code> and <code>post_tests.json</code> are atomically written (Jobs pass the task folder).</td></tr>
+            <tr><td><code>loop_guard</code></td><td><code>LoopGuardConfig()</code></td><td>Thresholds: <code>repeat_nudge_threshold=2</code>, <code>repeat_stall_threshold=4</code>, <code>cycle_stall_repeats=3</code>, <code>window_size=16</code>, <code>window_repeat_nudge_threshold=3</code>, <code>window_repeat_stall_threshold=5</code>.</td></tr>
+            <tr><td><code>memory</code></td><td><code>MemoryConfig()</code></td><td>3-tier memory bounds passed to <code>MemoryManager</code>. See <a href="memory-management.html">Memory Management</a>.</td></tr>
+            <tr><td><code>prompt</code></td><td><code>PromptConfig()</code></td><td>Prompt mode, context/output token limits, and extra system instructions. See <a href="prompt-builder.html">Prompt Builder</a>.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="state">3. <code>AgentState</code>, Statuses &amp; JSONL Replay</h2>
+      <p>
+        All mutable run state lives in <code>AgentState</code> (<code>src/agent/state.py</code>), making every run fully
+        inspectable and serializable to JSON/JSONL without hidden closures.
+      </p>
+      <h3><code>AgentStatus</code> Lifecycle Enum</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Status</th><th>Meaning</th><th>Typical Trigger</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><span class="tag tag-accent">RUNNING</span></td><td>Loop active</td><td>Initial state until a terminal condition fires.</td></tr>
+            <tr><td><span class="tag tag-green">COMPLETED</span></td><td>Finished normally</td><td>Model emitted final answer (and passed Verification Gate / Full-Suite Hook when enabled).</td></tr>
+            <tr><td><span class="tag tag-amber">MAX_STEPS</span></td><td>Budget exhausted</td><td><code>state.step_index &gt;= state.max_steps</code> before concluding.</td></tr>
+            <tr><td><span class="tag tag-amber">STALLED</span></td><td>Loop guard halt</td><td>Consecutive duplicate, 2-step oscillation cycle, or sliding-window repeat limit reached.</td></tr>
+            <tr><td><span class="tag tag-red">ERROR</span></td><td>Fatal error</td><td><code>max_consecutive_parse_errors</code> reached, unrecoverable LLM error, or context overflow after compaction.</td></tr>
+            <tr><td><span class="tag tag-red">CANCELLED</span></td><td>User stopped</td><td>Cooperative <code>cancel_event</code> set before turn start or right after LLM return.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3><code>TokenTotals</code> &amp; <code>StepRecord</code></h3>
+      <ul>
+        <li><code>TokenTotals</code> accumulates <code>prompt_tokens</code>, <code>completion_tokens</code>, <code>reasoning_tokens</code> (read from <code>usage.completion_tokens_details.reasoning_tokens</code>), <code>total_tokens</code>, <code>total_latency_ms</code>, and <code>ttft_ms_samples</code> (exposing <code>avg_ttft_ms</code>).</li>
+        <li><code>StepRecord</code> captures <code>step_index</code>, <code>action_kind</code>, <code>assistant_content</code>, <code>reasoning_content</code>, <code>tool_name</code>, <code>tool_arguments</code>, <code>tool_call_id</code>, <code>observation</code>, <code>tool_success</code>, <code>parse_error</code>, <code>loop_nudge</code>, <code>estimated_prompt_tokens</code>, <code>prompt_tokens</code>, <code>completion_tokens</code>, <code>latency_ms</code>, and <code>ttft_ms</code>.</li>
+        <li><code>AgentState.test_observability</code> holds the compact before/after/diff summary pointing to <code>baseline_tests.json</code> and <code>post_tests.json</code>.</li>
+        <li><code>AgentState.to_jsonl()</code> / <code>save_jsonl()</code> writes a header line (<code>"record_type": "state_summary"</code>) followed by one <code>"record_type": "step"</code> line per <code>StepRecord</code>.</li>
+      </ul>
+
+      <h2 id="parser">4. Dual-Mode <code>ActionParser</code> (<code>src/agent/parser.py</code>)</h2>
+      <p>
+        <code>ActionParser</code> never raises exceptions on malformed model output. Instead, it normalizes every
+        response into a <code>ParsedAction</code> with <code>ActionKind.TOOL_CALLS</code>,
+        <code>ActionKind.FINAL_ANSWER</code>, or <code>ActionKind.PARSE_ERROR</code> (containing exact corrective
+        instructions fed back as the next turn).
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Priority</th><th>Input Form</th><th>Parsing &amp; Validation Behavior</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>1</td>
+              <td>Native <code>response.tool_calls[]</code></td>
+              <td>Preferred whenever vLLM parses native tool tokens. Surfaces client-side JSON decode errors (<code>tc.parse_error</code>) as <code>PARSE_ERROR</code>; validates tool name and args against <code>ToolRegistry</code>. Aborts the turn on the first invalid call so the model fixes cleanly.</td>
+            </tr>
+            <tr>
+              <td>2</td>
+              <td>XML <code>&lt;tool_call&gt;...&lt;/tool_call&gt;</code></td>
+              <td>Regex extracts <strong>all</strong> blocks in the turn (multi-tool support). Unclosed <code>&lt;tool_call</code> tags return syntax-correction <code>PARSE_ERROR</code> instead of leaking as <code>FINAL_ANSWER</code>. Accepts stringified JSON inside <code>arguments</code> as a fallback.</td>
+            </tr>
+            <tr>
+              <td>3</td>
+              <td>Fenced JSON <code>```json { ... } ```</code></td>
+              <td>Fallback scanner detects one or more fenced JSON objects containing a <code>"name"</code> key. Fenced JSON without <code>"name"</code> is treated as illustrative prose. Strips only matched tool-call fences from <code>assistant_content</code>.</td>
+            </tr>
+            <tr>
+              <td>4</td>
+              <td>Empty response</td>
+              <td>If <code>finish_reason == "length"</code> (including runaway-thinking cutoffs), emits a targeted truncation error instructing the model to keep reasoning brief and emit a tool call directly. Otherwise prompts the model to invoke a tool or answer.</td>
+            </tr>
+            <tr>
+              <td>5</td>
+              <td>Plain non-empty text</td>
+              <td>Treated as <code>ActionKind.FINAL_ANSWER</code> and routed through the Verification Gate and Full-Repo Test Suite Hook before completing.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="batching">5. Multi-Tool Batching &amp; Parallel Read Execution</h2>
+      <p>
+        Modern models often emit multiple independent tool calls in one step (for example, 3 <code>read_file</code> calls
+        plus 1 <code>search_code</code>). <code>ReactAgent._handle_parsed_action()</code> executes batched turns safely:
+      </p>
+      <ol>
+        <li><strong>Batch Cap:</strong> Splits <code>parsed.tool_calls</code> into <code>allowed_calls[:limit]</code> and <code>overflow_calls[limit:]</code> where <code>limit = max(1, max_tool_calls_per_step)</code>.</li>
+        <li><strong>Sequential Pre-Dispatch Guard:</strong> Runs <code>LoopDetector.check_and_record()</code> sequentially over every allowed call before executing any tool. If any call hits <code>STALL</code>, halts immediately without side effects.</li>
+        <li><strong>Execution Mode Selection:</strong>
+          <ul>
+            <li><code>"single"</code>: 0 or 1 guarded call.</li>
+            <li><code>"parallel"</code>: <code>parallel_read_tools=True</code>, count &gt; 1, and <strong>every</strong> call satisfies <code>spec.is_read_only and not spec.is_mutating</code> (<code>list_dir</code>, <code>search_code</code>, <code>read_file</code>). Runs concurrently via <code>ThreadPoolExecutor(max_workers=len(guarded_calls))</code> while preserving original call order in results.</li>
+            <li><code>"sequential"</code>: Any batch containing a mutating tool (<code>edit_file</code>, <code>write_file</code>, <code>run_shell</code>) runs strictly in order.</li>
+          </ul>
+        </li>
+        <li><strong>Turn Recording:</strong> Records every executed call in original order in <code>MemoryManager</code> and <code>AgentState.steps</code>. Attaches <code>assistant_content</code> and <code>reasoning_content</code> only to the first turn (<code>idx == 0</code>) to avoid duplicating thoughts across batched observations.</li>
+        <li><strong>Overflow Matching:</strong> For every call in <code>overflow_calls</code>, records a synthetic failed turn and trace (<code>loop_decision="skipped"</code>, <code>metadata={"skipped": True}</code>) so every OpenAI <code>tool_call_id</code> stays paired with a tool response.</li>
+      </ol>
+
+      <h2 id="guard">6. <code>LoopDetector</code> &amp; Per-File History Reset (<code>src/agent/guard.py</code>)</h2>
+      <p>
+        Each tool call is canonicalized as <code>sha256(json.dumps({"name": name, "arguments": arguments}, sort_keys=True))[:16]</code>
+        so differently ordered JSON keys produce identical hashes. <code>LoopDetector.check_and_record()</code> applies
+        three independent checks in priority order:
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Check</th><th>Default Threshold</th><th>Decision</th><th>Notes</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Consecutive identical calls</td><td><code>repeat_stall_threshold = 4</code></td><td><span class="tag tag-red">STALL</span></td><td>Trailing run of identical hashes.</td></tr>
+            <tr><td>2-step alternating cycle (A, B, A, B, A, B)</td><td><code>cycle_stall_repeats = 3</code> (6 trailing entries)</td><td><span class="tag tag-red">STALL</span></td><td>Requires <code>a != b</code>; catches ping-pong loops.</td></tr>
+            <tr><td>Sliding-window repeat stall</td><td><code>5</code> in last <code>16</code> calls</td><td><span class="tag tag-red">STALL</span></td><td>Catches non-consecutive repeated calls without edits.</td></tr>
+            <tr><td>Consecutive identical nudge</td><td><code>repeat_nudge_threshold = 2</code></td><td><span class="tag tag-amber">NUDGE</span></td><td>Appends <code>[Loop Guard Notice: ...]</code> to the tool observation so the model pivots.</td></tr>
+            <tr><td>Sliding-window repeat nudge</td><td><code>3</code> in last <code>16</code> calls</td><td><span class="tag tag-amber">NUDGE</span></td><td>Suppressed during an active 2-step prefix (<code>A-B-A-B-A</code>) so cycle detection stays clean.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="callout ok">
+        <strong>Per-File Selective Reset After Successful Edits:</strong> When <code>edit_file</code> or
+        <code>write_file</code> succeeds, <code>ReactAgent</code> prunes prior hashes from
+        <code>state.action_history_hashes</code> <strong>only</strong> for <code>run_shell</code> and the specific
+        edited file path (tracked via <code>_action_hash_targets</code>). Unrelated files that the agent keeps
+        re-reading remain strictly guarded against loops!
+      </div>
+
+      <h2 id="overflow">7. Multi-Round Context Overflow Recovery</h2>
+      <p>
+        Even with pre-flight token budgeting, dense code or grep output can occasionally exceed vLLM's true BPE token
+        limit. <code>_call_llm_with_overflow_recovery()</code> detects <code>ContextOverflowError</code> (by class name
+        or <code>"context overflow"</code> in message — avoiding a hard import dependency on <code>src/llm/</code>) and
+        retries up to <code>max_overflow_retries = 4</code> times:
+      </p>
+      <ol>
+        <li>Calls <code>memory.compact_one_step()</code> to halve the rolling window / invoke optional summarizer / drop to 1 turn.</li>
+        <li>Rebuilds the full 5-layer prompt via <code>prompt_builder.build(...)</code>.</li>
+        <li>Re-dispatches the request. If compaction returns <code>False</code> or all 4 retries fail, returns an error string naming the post-compaction failure.</li>
+      </ol>
+
+      <h2 id="verification-gate">8. Verification Gate (Existing Tests Enforcement)</h2>
+      <p>
+        When <code>require_verification_before_finish=True</code>, attempting to emit a <code>FINAL_ANSWER</code> runs
+        <code>_check_verification_gate(state)</code>. It stays silent if <code>_verification_nudges_used &gt;= max_verification_nudges</code>
+        or if only 1 step remains (<code>max_steps - step_index &lt;= 1</code>). Otherwise, it blocks completion and
+        injects a corrective feedback turn when any of these conditions hold:
+      </p>
+      <ul>
+        <li><strong>Unverified edits:</strong> Repository source files were edited (<code>_last_edit_step &gt; 0</code>) and no passing test command ran afterward.</li>
+        <li><strong>Only newly created / inline tests passed:</strong> <code>_command_targets_existing_tests()</code> parses compound shell segments with <code>shlex</code> and rejects <code>python -c "..."</code> snippets and pytest runs targeting only agent-created files (<code>_created_files</code>). At least one pre-existing repo test target (or unscoped <code>pytest</code>/<code>tox</code>/<code>nox</code>) must pass after the last edit.</li>
+        <li><strong>Dangling test failure:</strong> The last test command failed (<code>_last_test_fail_step &gt; _last_test_pass_step</code>) with no subsequent passing run.</li>
+        <li><strong>Leftover scratch scripts:</strong> Any root-level ad-hoc test script written by the agent (<code>test_*.py</code> or <code>*_test.py</code> at repo root, tracked in <code>_created_scratch_files</code>) was not deleted via <code>rm</code> or <code>os.remove</code>/<code>os.unlink</code>.</li>
+      </ul>
+      <p class="small-note">
+        Note: Creating a new test file under <code>tests/</code> does not advance <code>_last_edit_step</code> so
+        adding regression tests alone does not falsely invalidate an already-verified source fix.
+      </p>
+
+      <h2 id="full-suite">9. Baseline &amp; Full-Repo Test Suite Hook</h2>
+      <p>
+        To prevent regressions on large codebases with pre-existing failing tests, <code>ReactAgent</code> includes a
+        baseline-aware full-repository test suite hook:
+      </p>
+      <ul>
+        <li><strong>Pre-Loop Baseline (<code>run_baseline_before_loop=True</code>):</strong> Runs the complete suite before step 1 (or lazily right before the first non-scratch file edit if only <code>run_full_test_suite_on_finish=True</code> is set). Parses pytest's <code>short test summary info</code> for exact <code>FAILED</code> and <code>ERROR</code> node IDs plus the final summary counts line.</li>
+        <li><strong>Post-Task Regression Check (<code>run_full_test_suite_on_finish=True</code>):</strong> When the agent concludes after making edits, re-runs the full suite and computes set differences against the baseline:
+          <ul>
+            <li><code>new_regressions = post_not_passed - baseline_not_passed</code></li>
+            <li><code>still_failing = post_not_passed &amp; baseline_not_passed</code></li>
+            <li><code>fixed = baseline_not_passed - post_not_passed</code></li>
+          </ul>
+        </li>
+        <li><strong>Pass / Fail Decision:</strong> Exit code <code>0</code> or <code>5</code> (no tests collected) passes immediately. If exit code is <code>1</code> with <code>new_regressions == []</code> and baseline was captured, it also <strong>passes</strong> (0 new regressions). Crashes, timeouts, or any new regression bounce a concise targeted failure excerpt (<code>_build_regression_excerpt</code>, capped at 4500 chars) back to the agent for self-correction (up to <code>max_full_suite_retries=3</code>).</li>
+        <li><strong>Disk Artifacts &amp; Observability:</strong> Writes <code>baseline_tests.json</code> and <code>post_tests.json</code> (including the <code>diff</code> object) into <code>config.test_artifacts_dir</code> via <code>atomic_write_text()</code> and attaches the compact summary to <code>state.test_observability</code> (and therefore <code>task.json</code> in the Jobs pipeline).</li>
+      </ul>
+
+      <h2 id="observability-hooks">10. Trace Emission &amp; Cooperative Cancellation</h2>
+      <p>
+        <code>ReactAgent</code> accepts two optional observer callbacks (both zero-overhead when omitted):
+      </p>
+      <ul>
+        <li><code>on_step(StepRecord)</code>: Lightweight per-step callback used by <code>python -m src.agent</code> CLI to print one-line stdout progress.</li>
+        <li><code>trace_sink: StepTraceSink</code>: Full deep-trace protocol (<code>emit_step(StepTraceEvent)</code>) wired by <code>JobManager</code> to a <code>CompositeTraceSink([DiskStepTraceSink, EventBusStepSink])</code>. Keeps <code>src/agent/</code> completely decoupled from disk layout and FastAPI SSE streams.</li>
+        <li><code>cancel_event: threading.Event</code>: Checked before every step and immediately after the LLM call returns. Used by <code>JobManager.cancel_job()</code> alongside closing the active HTTP client socket to stop long-running turns promptly.</li>
+      </ul>
+
+      <h2 id="contracts">11. Module &amp; Protocol Contracts</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>File</th><th>Primary Symbols</th><th>Key Methods &amp; Invariants</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>src/agent/state.py</code></td><td><code>AgentStatus</code>, <code>TokenTotals</code>, <code>StepRecord</code>, <code>AgentState</code></td><td>Explicit state machine with <code>to_dict()</code>, <code>from_dict()</code>, <code>to_jsonl()</code>, and <code>save_jsonl()</code>.</td></tr>
+            <tr><td><code>src/agent/parser.py</code></td><td><code>ActionParser</code>, <code>ActionKind</code>, <code>ParsedToolCall</code>, <code>ParsedAction</code>, <code>LLMResponseLike</code>, <code>RawToolCallLike</code></td><td>Structural protocols decouple parser from <code>src/llm</code>. Never raises on invalid JSON, unknown tools, or schema errors.</td></tr>
+            <tr><td><code>src/agent/guard.py</code></td><td><code>LoopDetector</code>, <code>LoopGuardConfig</code>, <code>LoopDecision</code>, <code>LoopCheckResult</code>, <code>hash_tool_call</code></td><td>Canonical SHA-256 prefix hashing; consecutive, 2-step oscillation, and sliding-window detection.</td></tr>
+            <tr><td><code>src/agent/loop.py</code></td><td><code>ReactAgent</code>, <code>AgentConfig</code>, <code>LLMClientProtocol</code></td><td>Main driver orchestrating prompt, LLM, parser, guard, tools, memory, verification gate, full-suite hook, and trace sinks.</td></tr>
+            <tr><td><code>src/agent/cli.py</code></td><td><code>main</code>, <code>_build_parser</code></td><td>Standalone CLI composition root for single-task local execution with optional SSH tunnel.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="cli">12. Single-Task CLI Reference (<code>python -m src.agent</code>)</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Flag</th><th>Required</th><th>Default</th><th>Description</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>--workspace</code></td><td>Yes</td><td>—</td><td>Target repository directory path.</td></tr>
+            <tr><td><code>--task</code></td><td>Yes</td><td>—</td><td>Problem statement / task instruction.</td></tr>
+            <tr><td><code>--task-id</code></td><td>No</td><td><code>cli-task</code></td><td>Identifier written into trajectory logs.</td></tr>
+            <tr><td><code>--max-steps</code></td><td>No</td><td><code>30</code></td><td>Maximum ReAct steps.</td></tr>
+            <tr><td><code>--mode</code></td><td>No</td><td><code>native</code></td><td><code>native</code> (OpenAI <code>tools[]</code>) or <code>text_react</code> (<code>&lt;tool_call&gt;</code> tags).</td></tr>
+            <tr><td><code>--tunnel</code></td><td>No</td><td><code>False</code></td><td>Automatically open SSH tunnel from <code>.env</code> with <code>/v1/models</code> check.</td></tr>
+            <tr><td><code>--trajectory-out</code></td><td>No</td><td><code>None</code></td><td>Writes raw <code>TrajectoryStore</code> JSONL and a replayable <code>.state.jsonl</code> alongside it.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <pre><code>.\.venv\Scripts\python.exe -m src.agent `
+  --workspace C:\path\to\repo `
+  --task "Fix the off-by-one bug in parser.py and run pytest." `
+  --max-steps 25 `
+  --mode native `
+  --tunnel `
+  --trajectory-out results/debug_run.jsonl</code></pre>
+
+      <h2 id="diagrams">13. Interactive Diagrams</h2>
+      <div class="callout warn">
+        <strong>Note on diagram scope:</strong> The embedded diagrams depict the core single-call ReAct sequence and
+        package LLD. Multi-tool parallel batching, cooperative cancellation, Verification Gate, baseline/post full-suite
+        test hooks, and <code>StepTraceSink</code> emission are documented in full detail in Sections 1–10 above.
+      </div>
       <div class="diagram-panel">
         <div class="diagram-header">
           <strong>ReAct Turn Lifecycle (Think &rarr; Parse &rarr; Loop Guard &rarr; Tool Dispatch &rarr; Persist)</strong>
@@ -45,8 +408,6 @@
         </div>
         <iframe class="diagram-frame" src="diagrams/react-loop-sequence.html" title="ReAct Loop High-Level Sequence Diagram" loading="lazy"></iframe>
       </div>
-
-      <h2>Low-Level Design (LLD) Diagram</h2>
       <div class="diagram-panel">
         <div class="diagram-header">
           <strong><code>src/agent/</code> State Machine, Parser &amp; Loop Guard LLD</strong>
@@ -54,40 +415,6 @@
         </div>
         <iframe class="diagram-frame" src="diagrams/react-loop-lld.html" title="ReAct Loop LLD Diagram" loading="lazy"></iframe>
       </div>
-
-      <h2>LLD Class &amp; Protocol Contracts</h2>
-      <table>
-        <thead>
-          <tr><th>File &amp; Symbol</th><th>Responsibility</th><th>Key Methods &amp; Invariants</th></tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td><code>src/agent/state.py</code><br><code>AgentStatus</code> / <code>TokenTotals</code> / <code>StepRecord</code> / <code>AgentState</code></td>
-            <td>Explicit serializable state machine and per-step telemetry accumulator.</td>
-            <td>Statuses: <code>RUNNING</code>, <code>COMPLETED</code>, <code>MAX_STEPS</code>, <code>STALLED</code>, <code>ERROR</code>; supports <code>to_dict()</code>, <code>from_dict()</code>, <code>to_jsonl()</code>, and <code>save_jsonl()</code>.</td>
-          </tr>
-          <tr>
-            <td><code>src/agent/parser.py</code><br><code>ActionParser</code> / <code>ParsedAction</code></td>
-            <td>Normalizes native <code>tool_calls[]</code>, <code>&lt;tool_call&gt;</code> tags, and fenced JSON blocks.</td>
-            <td>Validates tool names &amp; schemas via <code>ToolRegistry</code>; turns malformed JSON or unknown tools into <code>ActionKind.PARSE_ERROR</code> self-correction prompts instead of raising.</td>
-          </tr>
-          <tr>
-            <td><code>src/agent/guard.py</code><br><code>LoopDetector</code> / <code>LoopGuardConfig</code></td>
-            <td>Detects repeated identical tool calls and alternating 2-step oscillation cycles.</td>
-            <td><code>check_and_record()</code> hashes canonical <code>(name, arguments)</code>; emits <code>NUDGE</code> at <code>repeat_nudge_threshold=2</code> and <code>STALL</code> at <code>repeat_stall_threshold=4</code> or 3 A-B cycle repeats.</td>
-          </tr>
-          <tr>
-            <td><code>src/agent/loop.py</code><br><code>ReactAgent</code> / <code>LLMClientProtocol</code> / <code>AgentConfig</code></td>
-            <td>Orchestrates execution loop with step budgets, parse-error budgets, and overflow recovery.</td>
-            <td><code>run(task_prompt, *, task_id, trajectory_path, memory) -&gt; AgentState</code>; catches <code>ContextOverflowError</code>, runs <code>compact_one_step()</code>, and retries once.</td>
-          </tr>
-          <tr>
-            <td><code>src/agent/cli.py</code><br><code>python -m src.agent</code></td>
-            <td>Single-task CLI runner with optional SSH tunnel and live step telemetry.</td>
-            <td>Accepts <code>--workspace</code>, <code>--task</code>, <code>--max-steps</code>, <code>--mode native|text_react</code>, <code>--tunnel</code>, and <code>--trajectory-out</code>.</td>
-          </tr>
-        </tbody>
-      </table>
     </main>
   </div>
 </body>

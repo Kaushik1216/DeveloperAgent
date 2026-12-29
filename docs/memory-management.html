@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Memory Management — Docs</title>
+  <title>Memory Management — Developer Agent Docs</title>
   <link rel="stylesheet" href="../assets/style.css">
 </head>
 <body>
@@ -11,7 +11,7 @@
     <aside class="sidebar">
       <div class="brand">Developer Agent</div>
       <div class="brand-sub">Zero-Framework Engineering Docs</div>
-      <div class="nav-section">Documentation</div>
+      <div class="nav-section">Core Architecture</div>
       <ul class="nav-list">
         <li><a href="index.html">Architecture Overview</a></li>
         <li><a href="llm-client.html">Remote LLM Client</a></li>
@@ -19,13 +19,22 @@
         <li><a href="prompt-builder.html">Prompt Builder</a></li>
         <li><a href="memory-management.html" class="active">Memory Management</a></li>
         <li><a href="tools-execution.html">Tools &amp; Sandbox</a></li>
+      </ul>
+      <div class="nav-section">Evaluation &amp; Runtime</div>
+      <ul class="nav-list">
         <li><a href="evaluation-harness.html">Evaluation Harness</a></li>
         <li><a href="docker-sandbox.html">Docker Sandbox</a></li>
+      </ul>
+      <div class="nav-section">Platform &amp; UI</div>
+      <ul class="nav-list">
+        <li><a href="observability-and-jobs.html">Observability &amp; Jobs</a></li>
+        <li><a href="api-and-portal.html">FastAPI &amp; Web Portal</a></li>
       </ul>
       <div class="nav-section">Cross Links</div>
       <ul class="nav-list">
         <li><a href="../plan/memory-management.html">Component Plan &rarr;</a></li>
         <li><a href="../plan/index.html">Master Roadmap</a></li>
+        <li><a href="../eval-data/index.html">Eval Data Registry</a></li>
       </ul>
     </aside>
 
@@ -33,11 +42,165 @@
       <div class="breadcrumbs"><a href="index.html">Docs</a> / Memory Management</div>
       <h1>Memory &amp; Context Management <span class="badge badge-done">Implemented</span></h1>
       <p class="lead">
-        Three-tier memory subsystem in <code>src/memory/</code> keeping multi-step trajectories bounded inside
-        remote self-hosted context limits while preserving 100% of raw outputs in an append-only audit store.
+        Three-tier memory subsystem in <code>src/memory/</code> that keeps long multi-step trajectories safely inside
+        remote self-hosted context limits while preserving 100% of raw untruncated outputs in an append-only JSONL
+        audit store. Supports stale-read eviction, atomic multi-tool step compaction, rich outcome-preserving
+        deterministic summaries, and optional LLM-backed summarization via <code>CompactionSummarizer</code>.
       </p>
 
-      <h2>High-Level Sequence Diagram</h2>
+      <div class="meta-grid">
+        <div class="meta-card"><div class="meta-label">Package</div><div class="meta-value">src/memory/</div></div>
+        <div class="meta-card"><div class="meta-label">Rolling Window</div><div class="meta-value">60 turns (min 2 → 1)</div></div>
+        <div class="meta-card"><div class="meta-label">Observation Cap</div><div class="meta-value">260 lines / 24 KB</div></div>
+        <div class="meta-card"><div class="meta-label">Head / Tail Split</div><div class="meta-value">45% head / 55% tail</div></div>
+        <div class="meta-card"><div class="meta-label">Unit Tests</div><div class="meta-value">tests/test_memory.py (8)</div></div>
+      </div>
+
+      <nav class="toc" aria-label="On this page">
+        <div class="toc-title">On This Page</div>
+        <ul class="toc-list">
+          <li><a href="#tiers">1. Three-Tier Memory Model</a></li>
+          <li><a href="#config">2. MemoryConfig Defaults</a></li>
+          <li><a href="#store">3. Append-Only TrajectoryStore</a></li>
+          <li><a href="#truncator">4. Head+Tail ObservationTruncator</a></li>
+          <li><a href="#stale-reads">5. Stale-Read Eviction</a></li>
+          <li><a href="#compaction">6. Atomic Multi-Tool Compaction Escalation</a></li>
+          <li><a href="#summaries">7. Outcome-Preserving Deterministic Summaries</a></li>
+          <li><a href="#contracts">8. Module &amp; Protocol Contracts</a></li>
+          <li><a href="#diagrams">9. Interactive Diagrams</a></li>
+        </ul>
+      </nav>
+
+      <h2 id="tiers">1. Three-Tier Memory Model</h2>
+      <p>
+        <code>MemoryManager</code> separates <strong>storage</strong> (immutable raw records) from
+        <strong>projection</strong> (bounded <code>MemorySnapshot</code> handed to <code>PromptBuilder</code>):
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Tier</th><th>Data Structure</th><th>Retention</th><th>Contents &amp; Purpose</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Tier 1</strong>: Pinned Facts</td>
+              <td><code>PinnedFacts</code></td>
+              <td>Never evicted</td>
+              <td>Original <code>task_prompt</code>, unique ordered <code>modified_files</code>, unique ordered <code>inspected_files</code> (renders last 12), bounded FIFO <code>recent_failures</code> (max 5, deduplicated with recency move-to-end), and <code>notes</code> (e.g. baseline test suite summary).</td>
+            </tr>
+            <tr>
+              <td><strong>Tier 2</strong>: Rolling Turn Buffer</td>
+              <td><code>tuple[ProjectedTurn, ...]</code></td>
+              <td>Last <code>effective_window</code> turns</td>
+              <td>Full-fidelity recent turns passed to Layer 4 of the prompt. Each turn's observation is either replaced by a 1-line stale-read stub or clamped by <code>ObservationTruncator</code>. Model <code>reasoning_content</code> is stored raw but excluded from prompt replay.</td>
+            </tr>
+            <tr>
+              <td><strong>Tier 3</strong>: Compacted History</td>
+              <td>Rendered text block</td>
+              <td>All turns older than Tier 2</td>
+              <td>Combines optional cached <code>CompactionSummarizer</code> summary with concise 1-line deterministic factual bullets preserving target path/pattern/command, status, and tool outcome metadata.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="config">2. <code>MemoryConfig</code> Defaults (<code>src/memory/models.py</code>)</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Field</th><th>Default</th><th>Effect</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>rolling_window_turns</code></td><td><code>60</code></td><td>Initial number of recent turns retained in Tier 2 before deterministic compaction begins.</td></tr>
+            <tr><td><code>min_rolling_turns</code></td><td><code>2</code></td><td>Standard floor when halving the Tier 2 window during pressure compaction.</td></tr>
+            <tr><td><code>max_observation_lines</code></td><td><code>260</code></td><td>Maximum lines per single observation in prompt view (must be &ge; 4).</td></tr>
+            <tr><td><code>max_observation_bytes</code></td><td><code>24_000</code></td><td>Maximum UTF-8 bytes per single observation in prompt view (must be &ge; 256).</td></tr>
+            <tr><td><code>head_lines_ratio</code></td><td><code>0.45</code></td><td>45% kept at top (file headers, command context) / 55% at tail (tracebacks, pytest summaries). Allowed range: <code>0.1–0.9</code>.</td></tr>
+            <tr><td><code>evict_stale_reads</code></td><td><code>True</code></td><td>Replaces earlier successful <code>read_file</code> observations with a stub once that file is edited.</td></tr>
+            <tr><td><code>max_pinned_failures</code></td><td><code>5</code></td><td>Maximum recent failure first-lines retained in Tier 1 <code>PinnedFacts.recent_failures</code>.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="store">3. Append-Only <code>TrajectoryStore</code> (<code>src/memory/store.py</code>)</h2>
+      <ul>
+        <li>Stores every raw <code>TurnRecord</code> in memory as <code>_records: list[TurnRecord]</code> and returns immutable snapshot tuples via <code>all_records()</code>.</li>
+        <li>When <code>jsonl_path</code> is supplied (e.g. <code>jobs/&lt;job_id&gt;/&lt;task_folder&gt;/raw_trajectory.jsonl</code>), creates parent directories upfront and <strong>flushes immediately per turn</strong> so crashes or timeouts always preserve partial traces.</li>
+        <li>Never mutated by stale-read eviction, truncation, or window compaction — guaranteeing 100% lossless post-hoc inspection and replay.</li>
+      </ul>
+
+      <h2 id="truncator">4. Head+Tail <code>ObservationTruncator</code> (<code>src/memory/truncator.py</code>)</h2>
+      <p>Two-stage deterministic clamping protects context from both tall files and wide minified lines:</p>
+      <ol>
+        <li><strong>Fast Path:</strong> Returns text untouched if <code>lines &lt;= max_lines</code> and <code>utf8_bytes &lt;= max_bytes</code>.</li>
+        <li><strong>Line Split:</strong> Keeps <code>head_count = max(2, int(max_lines * head_lines_ratio))</code> and <code>tail_count = max(2, max_lines - head_count)</code>, inserting <code>... [omitted N lines / M bytes] ...</code>.</li>
+        <li><strong>Byte Clamp:</strong> If long lines still exceed <code>max_bytes</code>, reserves 80 bytes for the marker and slices UTF-8 bytes using the same head/tail ratio with safe <code>errors="ignore"</code> decoding, inserting <code>... [omitted K bytes] ...</code>.</li>
+      </ol>
+
+      <h2 id="stale-reads">5. Stale-Read Eviction</h2>
+      <p>
+        Whenever <code>record_turn()</code> sees a successful <code>edit_file</code> or <code>write_file</code>, it updates
+        <code>_latest_edit_step_by_file[rel_path] = turn.step_index</code> (preferring canonical metadata
+        <code>path</code> over raw argument <code>path</code>). During <code>build_snapshot()</code>, any earlier
+        successful <code>read_file</code> turn for that same file with <code>turn.step_index &lt; edit_step</code> is
+        projected with <code>evicted=True</code> and observation replaced by:
+      </p>
+      <pre><code>[evicted stale read of src/foo.py; re-read if needed]</code></pre>
+      <p>The original file content remains intact inside <code>TrajectoryStore</code>.</p>
+
+      <h2 id="compaction">6. Atomic Multi-Tool Compaction Escalation</h2>
+      <div class="callout">
+        <strong>Multi-Tool Boundary Invariant:</strong> In <code>build_snapshot()</code>, after computing
+        <code>split_idx = total - window</code>, the split advances forward while
+        <code>records[split_idx].step_index == records[split_idx - 1].step_index</code>. A batched multi-tool step
+        is <strong>never</strong> split across Tier 2 and Tier 3 — preventing orphaned <code>role="tool"</code> messages
+        that OpenAI/vLLM templates would reject with HTTP 400.
+      </div>
+      <p><code>compact_one_step()</code> sheds tokens in three escalating stages, returning <code>True</code> when progress was made:</p>
+      <ol>
+        <li><strong>Stage 1 — Halve Rolling Window (Zero LLM Cost):</strong> While <code>_effective_window &gt; min_rolling_turns</code> and <code>len(records) &gt; min_rolling_turns</code>, shrinks window by <code>max(1, window // 2)</code> down to <code>min_rolling_turns</code> (2).</li>
+        <li><strong>Stage 2 — Optional LLM Summarizer:</strong> If a <code>CompactionSummarizer</code> protocol implementation is injected and un-summarized older turns exist (<code>split_idx &gt; _llm_compacted_upto</code>), calls <code>summarize(to_summarize, existing_summary)</code> and caches the result.</li>
+        <li><strong>Stage 3 — Last-Resort Floor Shrink:</strong> If still over budget and <code>_effective_window &gt; 1</code>, shrinks Tier 2 down to <code>1</code> turn.</li>
+      </ol>
+
+      <h2 id="summaries">7. Outcome-Preserving Deterministic Summaries</h2>
+      <p>
+        For aged-out turns in Tier 3, <code>_summarize_turn_deterministic()</code> generates compact 1-line bullets
+        that preserve <em>what was queried</em> (including search pattern before path!) and <em>what came back</em>:
+      </p>
+      <pre><code>- Step 1 [list_dir . -> OK (14 entries)]
+- Step 2 [search_code 'validate_token' in src glob='*.py' -> OK (4 matches)]
+- Step 3 [read_file src/auth.py:1-120 -> OK (lines 1-120/245)]
+- Step 4 [edit_file src/auth.py -> OK]
+- Step 5 [run_shell 'pytest -q tests/test_auth.py' -> ERR]: AssertionError: expected 401
+- Step 6 [run_shell 'pytest -q tests/test_auth.py' -> OK (exit_code=0, '12 passed in 0.41s')]
+- Step 7 [feedback/ERR]: Invalid arguments for 'read_file': ...</code></pre>
+      <p class="small-note">
+        For <code>search_code</code>, <code>_format_turn_target()</code> checks <code>"pattern"</code> before
+        <code>"path"</code> so the regex query is never lost when a scope directory is also supplied.
+      </p>
+
+      <h2 id="contracts">8. Module &amp; Protocol Contracts</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>File</th><th>Symbols</th><th>Responsibility</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>src/memory/models.py</code></td><td><code>MemoryConfig</code>, <code>TurnRecord</code>, <code>PinnedFacts</code>, <code>ProjectedTurn</code>, <code>MemorySnapshot</code></td><td>Immutable-semantics raw turns, Tier 1 pinned facts, and prompt-view projection dataclasses.</td></tr>
+            <tr><td><code>src/memory/store.py</code></td><td><code>TrajectoryStore</code></td><td>Append-only in-memory buffer + immediate per-turn JSONL disk flush.</td></tr>
+            <tr><td><code>src/memory/truncator.py</code></td><td><code>ObservationTruncator</code></td><td>Line-first then UTF-8 byte head+tail observation clamping with explicit omission markers.</td></tr>
+            <tr><td><code>src/memory/manager.py</code></td><td><code>MemoryManager</code>, <code>CompactionSummarizer</code> (Protocol)</td><td>Single write entrypoint (<code>record_turn</code>), Tier 1/2/3 projection (<code>build_snapshot</code>), and progressive compaction (<code>compact_one_step</code>).</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="diagrams">9. Interactive Diagrams</h2>
+      <div class="callout warn">
+        <strong>Note on diagram scope:</strong> Diagrams reflect the core three-tier architecture. Updated defaults
+        (<code>rolling_window_turns=60</code>, <code>260 lines / 24 KB</code>), atomic multi-tool step splitting, and
+        outcome-preserving Tier 3 summaries are detailed in Sections 2, 6, and 7 above.
+      </div>
       <div class="diagram-panel">
         <div class="diagram-header">
           <strong>Raw Turn Recording, Prompt Projection &amp; Budget Compaction Sequence</strong>
@@ -45,8 +208,6 @@
         </div>
         <iframe class="diagram-frame" src="diagrams/memory-sequence.html" title="Memory Management High-Level Sequence Diagram" loading="lazy"></iframe>
       </div>
-
-      <h2>Low-Level Design (LLD) Diagram</h2>
       <div class="diagram-panel">
         <div class="diagram-header">
           <strong><code>src/memory/</code> Three-Tier Architecture LLD</strong>
@@ -54,40 +215,6 @@
         </div>
         <iframe class="diagram-frame" src="diagrams/memory-lld.html" title="Memory Management LLD Diagram" loading="lazy"></iframe>
       </div>
-
-      <h2>LLD Class &amp; Protocol Contracts</h2>
-      <table>
-        <thead>
-          <tr><th>File &amp; Symbol</th><th>Responsibility</th><th>Key Methods &amp; Invariants</th></tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td><code>src/memory/models.py</code><br><code>MemoryConfig</code> / <code>TurnRecord</code></td>
-            <td>Configuration and immutable-semantics raw turn payload.</td>
-            <td>Defaults: <code>rolling_window_turns=8</code>, <code>min_rolling_turns=2</code>, <code>max_observation_lines=160</code>, <code>max_observation_bytes=12000</code>, <code>evict_stale_reads=True</code>.</td>
-          </tr>
-          <tr>
-            <td><code>src/memory/models.py</code><br><code>PinnedFacts</code></td>
-            <td>Tier 1 memory: high-signal facts never evicted across the trajectory.</td>
-            <td>Tracks <code>task_prompt</code>, <code>modified_files</code>, <code>inspected_files</code>, <code>recent_failures</code> (bounded FIFO), and <code>notes</code>; renders via <code>render() -&gt; str</code>.</td>
-          </tr>
-          <tr>
-            <td><code>src/memory/store.py</code><br><code>TrajectoryStore</code></td>
-            <td>Append-only raw turn buffer optionally mirrored to JSONL on disk.</td>
-            <td><code>append(TurnRecord)</code> and <code>all_records() -&gt; tuple[TurnRecord, ...]</code>; never modified by prompt-view eviction or compaction.</td>
-          </tr>
-          <tr>
-            <td><code>src/memory/truncator.py</code><br><code>ObservationTruncator</code></td>
-            <td>Deterministic head+tail observation compressor.</td>
-            <td><code>truncate(text) -&gt; str</code> preserves head 45% (headers) and tail 55% (tracebacks/pytest summaries) with explicit line/byte omission markers.</td>
-          </tr>
-          <tr>
-            <td><code>src/memory/manager.py</code><br><code>MemoryManager</code> &amp; <code>CompactionSummarizer</code></td>
-            <td>Projects Tier 1/2/3 <code>MemorySnapshot</code> and executes progressive compaction.</td>
-            <td><code>record_turn(turn)</code> indexes file edits to mark earlier <code>read_file</code> turns stale; <code>build_snapshot()</code> splits records into Tier 3 compacted history + Tier 2 active turns; <code>compact_one_step()</code> shrinks rolling window or invokes optional <code>CompactionSummarizer</code>.</td>
-          </tr>
-        </tbody>
-      </table>
     </main>
   </div>
 </body>

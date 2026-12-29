@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Prompt Builder — Docs</title>
+  <title>Prompt Builder — Developer Agent Docs</title>
   <link rel="stylesheet" href="../assets/style.css">
 </head>
 <body>
@@ -11,7 +11,7 @@
     <aside class="sidebar">
       <div class="brand">Developer Agent</div>
       <div class="brand-sub">Zero-Framework Engineering Docs</div>
-      <div class="nav-section">Documentation</div>
+      <div class="nav-section">Core Architecture</div>
       <ul class="nav-list">
         <li><a href="index.html">Architecture Overview</a></li>
         <li><a href="llm-client.html">Remote LLM Client</a></li>
@@ -19,13 +19,22 @@
         <li><a href="prompt-builder.html" class="active">Prompt Builder</a></li>
         <li><a href="memory-management.html">Memory Management</a></li>
         <li><a href="tools-execution.html">Tools &amp; Sandbox</a></li>
+      </ul>
+      <div class="nav-section">Evaluation &amp; Runtime</div>
+      <ul class="nav-list">
         <li><a href="evaluation-harness.html">Evaluation Harness</a></li>
         <li><a href="docker-sandbox.html">Docker Sandbox</a></li>
+      </ul>
+      <div class="nav-section">Platform &amp; UI</div>
+      <ul class="nav-list">
+        <li><a href="observability-and-jobs.html">Observability &amp; Jobs</a></li>
+        <li><a href="api-and-portal.html">FastAPI &amp; Web Portal</a></li>
       </ul>
       <div class="nav-section">Cross Links</div>
       <ul class="nav-list">
         <li><a href="../plan/prompt-builder.html">Component Plan &rarr;</a></li>
         <li><a href="../plan/index.html">Master Roadmap</a></li>
+        <li><a href="../eval-data/index.html">Eval Data Registry</a></li>
       </ul>
     </aside>
 
@@ -33,11 +42,219 @@
       <div class="breadcrumbs"><a href="index.html">Docs</a> / Prompt Builder</div>
       <h1>Prompt Builder &amp; Token Budget Engine <span class="badge badge-done">Implemented</span></h1>
       <p class="lead">
-        Five-layer prompt assembly pipeline in <code>src/prompt/</code> designed for remote KV-cache prefix reuse,
-        dual-mode tool serialization (<code>native</code> and <code>text_react</code>), and pre-flight token budgeting.
+        Five-layer KV-cache prefix-stable prompt assembly pipeline in <code>src/prompt/</code>. Combines single-source
+        tool schema serialization (<code>native</code> OpenAI tools and <code>text_react</code> XML tags), fast BFS
+        repository environment snapshots, multi-tool step grouping, calibrated zero-dependency BPE token estimation,
+        and an iterative pre-flight budget compaction loop.
       </p>
 
-      <h2>High-Level Sequence Diagram</h2>
+      <div class="meta-grid">
+        <div class="meta-card"><div class="meta-label">Package</div><div class="meta-value">src/prompt/</div></div>
+        <div class="meta-card"><div class="meta-label">Modes</div><div class="meta-value">native / text_react</div></div>
+        <div class="meta-card"><div class="meta-label">Default Budget</div><div class="meta-value">28,160 tok (32K ctx)</div></div>
+        <div class="meta-card"><div class="meta-label">BPE Proxy</div><div class="meta-value">1.18 &times; len / 3.5</div></div>
+        <div class="meta-card"><div class="meta-label">Unit Tests</div><div class="meta-value">tests/test_prompt.py (6)</div></div>
+      </div>
+
+      <nav class="toc" aria-label="On this page">
+        <div class="toc-title">On This Page</div>
+        <ul class="toc-list">
+          <li><a href="#layering">1. Actual Message Ordering &amp; KV-Cache Strategy</a></li>
+          <li><a href="#config">2. PromptConfig &amp; Input Budget Formula</a></li>
+          <li><a href="#templates">3. System Prompt Templates &amp; Workflow Rules</a></li>
+          <li><a href="#snapshot">4. BFS EnvironmentSnapshotBuilder</a></li>
+          <li><a href="#serializer">5. ToolSchemaSerializer (Single Source of Truth)</a></li>
+          <li><a href="#grouping">6. Multi-Tool Step Grouping &amp; Rendering</a></li>
+          <li><a href="#tokenizer">7. Calibrated TokenEstimator &amp; Pre-Flight Loop</a></li>
+          <li><a href="#contracts">8. Module &amp; Protocol Contracts</a></li>
+          <li><a href="#diagrams">9. Interactive Diagrams</a></li>
+        </ul>
+      </nav>
+
+      <h2 id="layering">1. Actual Message Ordering &amp; KV-Cache Strategy</h2>
+      <div class="callout ok">
+        <strong>KV-Cache Optimization (Important!):</strong> Inside <code>PromptBuilder._assemble_messages()</code>,
+        the mutable <strong>Layer 3 Working Memory</strong> block is deliberately emitted <em>after</em> the rolling
+        <strong>Layer 4 Active Trajectory</strong>. Because working memory changes every turn (new inspected/edited
+        files, failures, compacted summaries), placing it at the tail guarantees that Layers 1, 2, and all earlier
+        trajectory turns stay <strong>byte-identical</strong> across consecutive requests — maximizing vLLM automatic
+        prefix caching hits.
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Position</th><th>Logical Layer</th><th>Role</th><th>Mutability</th><th>Exact Contents</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Index 0</td>
+              <td><strong>Layer 1</strong>: Static System Prefix</td>
+              <td><code>system</code> (index 0 only!)</td>
+              <td>Immutable per run</td>
+              <td><code>BASE_SYSTEM_PROMPT</code>, plus <code>TEXT_REACT_INSTRUCTIONS</code> and text tool docs in <code>text_react</code> mode, plus optional <code>extra_system_instructions</code>. Pre-computed once in <code>__init__</code>.</td>
+            </tr>
+            <tr>
+              <td>Index 1</td>
+              <td><strong>Layer 2</strong>: Environment Snapshot + Task</td>
+              <td><code>user</code></td>
+              <td>Immutable per task</td>
+              <td><code>env_snapshot.render()</code> (OS, shell hint, Python version, workspace name, depth&le;2 BFS tree) + <code>Task:\n{task_prompt}</code>.</td>
+            </tr>
+            <tr>
+              <td>Indices 2..N</td>
+              <td><strong>Layer 4</strong>: Active Trajectory</td>
+              <td><code>assistant</code> / <code>tool</code> (or <code>user</code> in text mode)</td>
+              <td>Append-only (except stale evictions)</td>
+              <td>Tier 2 rolling turns from <code>memory.build_snapshot().active_turns</code>, grouped by <code>step_index</code> so multi-tool calls emit a single assistant message with all <code>tool_calls[]</code> followed by paired <code>role="tool"</code> messages.</td>
+            </tr>
+            <tr>
+              <td>Tail (if turns &gt; 0)</td>
+              <td><strong>Layer 3</strong>: Working Memory Block</td>
+              <td><code>user</code></td>
+              <td>Updated per step</td>
+              <td><code>[Working Memory]\n{snapshot.working_memory_text}</code> containing Tier 1 <code>PinnedFacts</code> and Tier 3 compacted history stubs / optional LLM summary.</td>
+            </tr>
+            <tr>
+              <td>Final (optional)</td>
+              <td><strong>Layer 5</strong>: Step Epilogue</td>
+              <td><code>user</code></td>
+              <td>Dynamic near end</td>
+              <td>Emitted only when <code>max_steps - step_index &lt;= epilogue_warning_threshold</code> (default <code>3</code>): reminds the model to prioritize verifying and concluding.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="config">2. <code>PromptConfig</code> &amp; Input Budget Formula</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Field</th><th>Default</th><th>Description</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>mode</code></td><td><code>"native"</code></td><td><code>"native"</code> attaches OpenAI <code>tools[]</code> JSON schemas; <code>"text_react"</code> sets <code>tools=None</code> and injects XML <code>&lt;tool_call&gt;</code> docs into Layer 1.</td></tr>
+            <tr><td><code>max_context_tokens</code></td><td><code>32_768</code></td><td>Remote model's <code>max_model_len</code> (overridable per job from Web Portal).</td></tr>
+            <tr><td><code>max_output_tokens</code></td><td><code>4_096</code></td><td>Completion token reserve subtracted before calculating prompt budget.</td></tr>
+            <tr><td><code>budget_safety_reserve</code></td><td><code>512</code></td><td>Extra margin preventing boundary HTTP 400 overflows.</td></tr>
+            <tr><td><code>epilogue_warning_threshold</code></td><td><code>3</code></td><td>Injects Layer 5 budget notice when remaining steps &le; threshold.</td></tr>
+            <tr><td><code>extra_system_instructions</code></td><td><code>""</code></td><td>Optional domain/task instructions appended to Layer 1 during <code>__init__</code>.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <pre><code>input_token_budget = max(
+    1024,
+    max_context_tokens - max_output_tokens - budget_safety_reserve,
+)
+# Example (defaults): 32768 - 4096 - 512 = 28160 tokens</code></pre>
+
+      <h2 id="templates">3. System Prompt Templates &amp; Workflow Rules (<code>src/prompt/templates.py</code>)</h2>
+      <p>
+        <code>BASE_SYSTEM_PROMPT</code> enforces strict software engineering discipline aligned with the agent's
+        multi-tool batching and verification harness:
+      </p>
+      <ul>
+        <li><strong>1. INSPECT:</strong> Read and search before editing. Explicitly instructs the model to batch independent read-only inspections (<code>list_dir</code>, <code>search_code</code>, <code>read_file</code>) into a single <code>tool_calls</code> array in one turn.</li>
+        <li><strong>2. EDIT:</strong> Minimal, focused edits via <code>edit_file</code> (or <code>write_file</code> for new files). Batch independent edits to different files. Inspect returned diffs carefully to confirm no intended lines were dropped.</li>
+        <li><strong>3. VERIFY:</strong> Run relevant <strong>existing</strong> repository tests under <code>tests/</code> via <code>pytest</code> in <code>run_shell</code> after the final edit. Informs the agent that the harness runs the full repository test suite on completion and sends back regressions. Forbids deleting, skipping, or weakening existing tests, and instructs removing temporary scratch scripts (<code>test_*.py</code>).</li>
+        <li><strong>Strict Integrity Rules:</strong> Prohibits fabricating paths, symbols, snippets, or test results; discourages repeating failed calls or re-reading unchanged files.</li>
+      </ul>
+      <p>
+        When <code>text_react_mode=True</code>, <code>build_system_prompt()</code> appends
+        <code>TEXT_REACT_INSTRUCTIONS</code> instructing the model to emit one
+        <code>&lt;tool_call&gt;{"name": "...", "arguments": {...}}&lt;/tool_call&gt;</code> block per call (allowing
+        multiple blocks per turn).
+      </p>
+
+      <h2 id="snapshot">4. BFS <code>EnvironmentSnapshotBuilder</code> (<code>src/prompt/snapshot.py</code>)</h2>
+      <p>
+        Built once per task to eliminate redundant initial discovery calls. Uses <strong>Breadth-First Search (BFS)</strong>
+        level-by-level rather than DFS so a single huge subdirectory can never crowd out sibling top-level directories.
+      </p>
+      <ul>
+        <li><strong>Defaults:</strong> <code>ignore_dirs=DEFAULT_IGNORE_DIRS</code>, <code>max_depth=2</code>, <code>max_entries=80</code>.</li>
+        <li><strong>Sorting:</strong> Directories first, then files, case-insensitive alphabetical within each level.</li>
+        <li><strong>OS-Aware Shell Hint:</strong> <code>EnvironmentSnapshot.render()</code> emits <code>"Windows cmd.exe (use dir, type, where, or python -c; avoid Unix-only commands like ls)"</code> on Windows, or <code>"POSIX sh"</code> on Linux/macOS/Docker.</li>
+        <li><strong>Docker Support:</strong> In Docker sandbox runs, <code>DockerSandboxManager.build_environment_snapshot()</code> produces the exact same <code>EnvironmentSnapshot</code> dataclass from inside <code>/workspace</code> and injects it directly into <code>PromptBuilder</code>.</li>
+        <li><strong>Empty / Truncated Handling:</strong> Renders <code>  (empty)</code> for empty workspaces and appends <code>  ... [truncated at 80 entries]</code> when capped.</li>
+      </ul>
+
+      <h2 id="serializer">5. <code>ToolSchemaSerializer</code> (Single Source of Truth)</h2>
+      <p>
+        Reads live metadata directly from <code>ToolRegistry</code> so adding/modifying a tool automatically updates
+        both runtime validation and prompt schemas:
+      </p>
+      <ul>
+        <li><code>to_openai_tools(registry)</code> &rarr; delegates to <code>registry.to_openai_schemas()</code> (strict OpenAI function schemas with <code>"additionalProperties": false</code>).</li>
+        <li><code>to_text_react_docs(registry)</code> &rarr; formats bulleted human-readable descriptions listing each parameter's name, type, required/optional status, and JSON default value. Returns <code>"Available Tools: (none)"</code> for empty registries.</li>
+      </ul>
+
+      <h2 id="grouping">6. Multi-Tool Step Grouping &amp; Rendering</h2>
+      <p>
+        Because <code>MemoryManager</code> stores one <code>TurnRecord</code> per tool call, a parallel/batched step
+        produces multiple consecutive turns sharing the same <code>step_index</code>.
+        <code>PromptBuilder._group_turns_by_step()</code> merges consecutive non-feedback tool turns with the same
+        <code>step_index</code> back into a single logical LLM turn:
+      </p>
+      <ul>
+        <li><strong>Native mode:</strong> Emits <strong>one</strong> <code>{"role": "assistant", "content": first.assistant_content, "tool_calls": [...]}</code> message followed immediately by N paired <code>{"role": "tool", "tool_call_id": ..., "name": ..., "content": ...}</code> messages.</li>
+        <li><strong>Text ReAct mode:</strong> Concatenates multiple <code>&lt;tool_call&gt;...&lt;/tool_call&gt;</code> blocks into one assistant message and joins observations as <code>Observation (tool_name):\n...</code> in one user message.</li>
+        <li><strong>Parse Feedback / Final Turns:</strong> Never grouped; rendered as plain assistant/user <code>Feedback:\n...</code> pairs.</li>
+      </ul>
+
+      <h2 id="tokenizer">7. Calibrated <code>TokenEstimator</code> &amp; Pre-Flight Loop</h2>
+      <p>
+        <code>CharHeuristicTokenEstimator</code> (<code>src/prompt/tokenizer.py</code>) provides a conservative
+        zero-dependency BPE proxy calibrated specifically for source code, diffs, and grep outputs:
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Parameter</th><th>Default</th><th>Role</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>chars_per_token</code></td><td><code>3.5</code></td><td>Conservative denominator for dense code/punctuation tokens.</td></tr>
+            <tr><td><code>safety_multiplier</code></td><td><code>1.18</code></td><td>18% upward margin (calibrated against real vLLM BPE tokenization).</td></tr>
+            <tr><td><code>per_message_overhead</code></td><td><code>8</code></td><td>Special chat-template tokens per message (+ <code>4</code> reply priming tokens overall).</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>
+        <code>estimate_messages(messages, tools)</code> counts string content (or JSON-serialized structured blocks),
+        assistant <code>tool_calls</code> JSON, tool <code>name</code> headers, and the full attached OpenAI
+        <code>tools</code> schema JSON.
+      </p>
+      <p>
+        Inside <code>PromptBuilder.build()</code>, if <code>estimated &gt; input_token_budget</code>, it loops calling
+        <code>memory.compact_one_step()</code> and re-assembling until either the prompt fits
+        (<code>within_budget=True</code>) or memory reaches its minimum footprint (<code>within_budget=False</code>).
+        The returned <code>BuiltPrompt</code> dataclass records <code>messages</code>, <code>tools</code>,
+        <code>estimated_tokens</code>, <code>input_budget</code>, <code>compactions_triggered</code>, and
+        <code>within_budget</code> — all captured directly into <code>PromptTrace</code> for step observability.
+      </p>
+
+      <h2 id="contracts">8. Module &amp; Protocol Contracts</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>File</th><th>Symbols</th><th>Responsibility</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>src/prompt/templates.py</code></td><td><code>BASE_SYSTEM_PROMPT</code>, <code>TEXT_REACT_INSTRUCTIONS</code>, <code>build_system_prompt</code></td><td>Immutable Layer 1 workflow instructions and integrity rules.</td></tr>
+            <tr><td><code>src/prompt/serializer.py</code></td><td><code>ToolSchemaSerializer</code></td><td>Exports <code>ToolRegistry</code> specs to OpenAI JSON schemas or text ReAct docs.</td></tr>
+            <tr><td><code>src/prompt/snapshot.py</code></td><td><code>EnvironmentSnapshot</code>, <code>EnvironmentSnapshotBuilder</code></td><td>BFS, ignore-aware repo layout + OS/shell/Python header for Layer 2.</td></tr>
+            <tr><td><code>src/prompt/tokenizer.py</code></td><td><code>TokenEstimator</code> (Protocol), <code>CharHeuristicTokenEstimator</code></td><td>DIP protocol and calibrated zero-dependency BPE token estimator.</td></tr>
+            <tr><td><code>src/prompt/builder.py</code></td><td><code>PromptMode</code>, <code>PromptConfig</code>, <code>BuiltPrompt</code>, <code>PromptBuilder</code></td><td>Assembles KV-cache-stable messages, groups multi-tool turns, and drives pre-flight compaction.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="diagrams">9. Interactive Diagrams</h2>
+      <div class="callout warn">
+        <strong>Note on diagram scope:</strong> The diagrams illustrate the core 5-layer prompt build and budget loop.
+        The current implementation emits Layer 4 before Layer 3 for KV-cache stability, groups multi-tool steps by
+        <code>step_index</code>, uses BFS snapshot traversal, and applies a <code>1.18</code> BPE safety multiplier.
+      </div>
       <div class="diagram-panel">
         <div class="diagram-header">
           <strong>5-Layer Assembly &amp; Pre-Flight Token Budget Loop Sequence</strong>
@@ -45,8 +262,6 @@
         </div>
         <iframe class="diagram-frame" src="diagrams/prompt-sequence.html" title="Prompt Builder High-Level Sequence Diagram" loading="lazy"></iframe>
       </div>
-
-      <h2>Low-Level Design (LLD) Diagram</h2>
       <div class="diagram-panel">
         <div class="diagram-header">
           <strong><code>src/prompt/</code> Component &amp; Budgeter LLD</strong>
@@ -54,54 +269,6 @@
         </div>
         <iframe class="diagram-frame" src="diagrams/prompt-lld.html" title="Prompt Builder LLD Diagram" loading="lazy"></iframe>
       </div>
-
-      <h2>LLD Class &amp; Protocol Contracts</h2>
-      <table>
-        <thead>
-          <tr><th>File &amp; Symbol</th><th>Responsibility</th><th>Key Methods &amp; Invariants</th></tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td><code>src/prompt/templates.py</code><br><code>build_system_prompt</code></td>
-            <td>Renders immutable Layer 1 instructions enforcing inspect &rarr; edit &rarr; verify discipline.</td>
-            <td>Appends <code>TEXT_REACT_INSTRUCTIONS</code> and text tool docs only when <code>text_react_mode=True</code>.</td>
-          </tr>
-          <tr>
-            <td><code>src/prompt/serializer.py</code><br><code>ToolSchemaSerializer</code></td>
-            <td>Single-source-of-truth serializer reading <code>ToolRegistry</code> metadata.</td>
-            <td><code>to_openai_tools(registry)</code> exports OpenAI JSON schemas; <code>to_text_react_docs(registry)</code> renders text descriptions.</td>
-          </tr>
-          <tr>
-            <td><code>src/prompt/snapshot.py</code><br><code>EnvironmentSnapshotBuilder</code></td>
-            <td>Builds immutable per-task OS, Python runtime, and depth&le;2 repository tree.</td>
-            <td><code>build(workspace_root) -&gt; EnvironmentSnapshot</code> filters <code>DEFAULT_IGNORE_DIRS</code> and caps at 80 entries (&lt;50ms).</td>
-          </tr>
-          <tr>
-            <td><code>src/prompt/tokenizer.py</code><br><code>TokenEstimator</code> / <code>CharHeuristicTokenEstimator</code></td>
-            <td>Protocol and conservative zero-dependency BPE token estimator.</td>
-            <td><code>estimate_messages(messages, tools)</code> uses <code>1.15 * len(text) / 3.5</code> + 8 tokens per message overhead.</td>
-          </tr>
-          <tr>
-            <td><code>src/prompt/builder.py</code><br><code>PromptBuilder</code> / <code>PromptConfig</code> / <code>BuiltPrompt</code></td>
-            <td>Assembles 5 layers and enforces <code>input_token_budget</code> before HTTP dispatch.</td>
-            <td><code>input_token_budget = max_context_tokens - max_output_tokens - budget_safety_reserve</code>; keeps <code>role="system"</code> strictly at index 0; loops <code>memory.compact_one_step()</code> when over budget.</td>
-          </tr>
-        </tbody>
-      </table>
-
-      <h2>Prompt Layering Architecture</h2>
-      <table>
-        <thead>
-          <tr><th>Layer</th><th>Mutability</th><th>Contents</th></tr>
-        </thead>
-        <tbody>
-          <tr><td>1. Static System Prefix</td><td>Immutable per run</td><td>System role (index 0 only), edit-then-verify rules, and tool contracts.</td></tr>
-          <tr><td>2. Environment Snapshot + Task</td><td>Immutable per task</td><td>OS, Python version, repo tree (depth&le;2), and task prompt (KV-cache friendly).</td></tr>
-          <tr><td>3. Working Memory Block</td><td>Updated per step</td><td>Tier 1 <code>PinnedFacts</code> + Tier 3 compacted history emitted as a <code>user</code> block.</td></tr>
-          <tr><td>4. Active Trajectory</td><td>Appended per turn</td><td>Tier 2 rolling turns formatted for <code>native</code> (<code>tool_calls</code>/<code>tool</code>) or <code>text_react</code>.</td></tr>
-          <tr><td>5. Step Epilogue (Optional)</td><td>Dynamic</td><td>Remaining-step budget notice emitted when <code>max_steps - step_index &le; 3</code>.</td></tr>
-        </tbody>
-      </table>
     </main>
   </div>
 </body>

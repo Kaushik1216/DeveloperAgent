@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Tools &amp; Sandbox — Docs</title>
+  <title>Tools &amp; Sandbox — Developer Agent Docs</title>
   <link rel="stylesheet" href="../assets/style.css">
 </head>
 <body>
@@ -11,7 +11,7 @@
     <aside class="sidebar">
       <div class="brand">Developer Agent</div>
       <div class="brand-sub">Zero-Framework Engineering Docs</div>
-      <div class="nav-section">Documentation</div>
+      <div class="nav-section">Core Architecture</div>
       <ul class="nav-list">
         <li><a href="index.html">Architecture Overview</a></li>
         <li><a href="llm-client.html">Remote LLM Client</a></li>
@@ -19,13 +19,22 @@
         <li><a href="prompt-builder.html">Prompt Builder</a></li>
         <li><a href="memory-management.html">Memory Management</a></li>
         <li><a href="tools-execution.html" class="active">Tools &amp; Sandbox</a></li>
+      </ul>
+      <div class="nav-section">Evaluation &amp; Runtime</div>
+      <ul class="nav-list">
         <li><a href="evaluation-harness.html">Evaluation Harness</a></li>
         <li><a href="docker-sandbox.html">Docker Sandbox</a></li>
+      </ul>
+      <div class="nav-section">Platform &amp; UI</div>
+      <ul class="nav-list">
+        <li><a href="observability-and-jobs.html">Observability &amp; Jobs</a></li>
+        <li><a href="api-and-portal.html">FastAPI &amp; Web Portal</a></li>
       </ul>
       <div class="nav-section">Cross Links</div>
       <ul class="nav-list">
         <li><a href="../plan/tools-execution.html">Component Plan &rarr;</a></li>
         <li><a href="../plan/index.html">Master Roadmap</a></li>
+        <li><a href="../eval-data/index.html">Eval Data Registry</a></li>
       </ul>
     </aside>
 
@@ -33,71 +42,191 @@
       <div class="breadcrumbs"><a href="index.html">Docs</a> / Tools &amp; Sandbox</div>
       <h1>Tool Registry &amp; Execution Sandbox <span class="badge badge-done">Implemented</span></h1>
       <p class="lead">
-        Sandboxed, SOLID-structured toolset implemented in <code>src/tools/</code> with canonical path confinement,
-        strict schema validation, unique-match diff editing, and process-tree timeout cleanup.
+        Sandboxed, SOLID-structured developer toolset in <code>src/tools/</code> providing identical schemas and
+        semantics across both <strong>local workspaces</strong> and <strong>ephemeral Docker containers</strong>
+        (<code>/workspace</code>). Enforces canonical path confinement, missing-tail symlink checks, strict runtime
+        type validation, CRLF-preserving diff edits with Python AST syntax checks, priority-sorted code search, and
+        process-tree timeout cleanup.
       </p>
 
-      <h2>High-Level Sequence Diagram</h2>
+      <div class="meta-grid">
+        <div class="meta-card"><div class="meta-label">Package</div><div class="meta-value">src/tools/</div></div>
+        <div class="meta-card"><div class="meta-label">Default Tools</div><div class="meta-value">6 (3 read / 3 mutating)</div></div>
+        <div class="meta-card"><div class="meta-label">Backends</div><div class="meta-value">Local + Docker</div></div>
+        <div class="meta-card"><div class="meta-label">Shell Cap</div><div class="meta-value">24 KB (1/3 head, 2/3 tail)</div></div>
+        <div class="meta-card"><div class="meta-label">Unit Tests</div><div class="meta-value">tests/test_tools.py (12)</div></div>
+      </div>
+
+      <nav class="toc" aria-label="On this page">
+        <div class="toc-title">On This Page</div>
+        <ul class="toc-list">
+          <li><a href="#sandbox">1. WorkspaceSandbox &amp; Symlink Confinement</a></li>
+          <li><a href="#schema">2. ToolSpec Validation &amp; Registry Dispatch</a></li>
+          <li><a href="#catalog">3. Complete 6-Tool Reference</a></li>
+          <li><a href="#formatting">4. Shared Formatting &amp; Diagnostic Helpers</a></li>
+          <li><a href="#docker-tools">5. Docker-Backed Tools &amp; ContainerExecutor</a></li>
+          <li><a href="#factory">6. Composition Root (create_default_registry)</a></li>
+          <li><a href="#contracts">7. Module &amp; Class Contracts</a></li>
+          <li><a href="#diagrams">8. Interactive Diagrams</a></li>
+        </ul>
+      </nav>
+
+      <h2 id="sandbox">1. <code>WorkspaceSandbox</code> &amp; Symlink Confinement (<code>src/tools/sandbox.py</code>)</h2>
+      <p>
+        Every local filesystem and search tool resolves paths through one shared <code>WorkspaceSandbox</code> bound to
+        a canonicalized repository root:
+      </p>
+      <ul>
+        <li><strong>Path Escape Blocking:</strong> Rejects <code>..</code> climbs and symlinks targeting outside <code>self.root</code> by raising <code>PathEscapeError</code> (converted into an actionable failed <code>ToolResult</code> by <code>ToolRegistry.dispatch()</code>).</li>
+        <li><strong>Missing-Tail Symlink Resolution:</strong> For files that do not yet exist (e.g. <code>write_file</code>), <code>_resolve_with_missing_tail()</code> climbs to the deepest existing ancestor, runs <code>os.path.realpath()</code> on it, then lexically collapses remaining <code>.</code>/<code>..</code> segments. Even a symlinked parent directory pointing outside the repo is caught before creating any directory or file.</li>
+        <li><strong>Root Protection:</strong> File-only tools pass <code>allow_root=False</code> so reads/edits/writes cannot target the repo root directory itself.</li>
+        <li><strong>POSIX Normalization:</strong> <code>relative_path()</code> always returns POSIX <code>/</code> separators so memory, logs, and cross-platform diffs stay identical on Windows and Linux.</li>
+        <li><strong><code>DEFAULT_IGNORE_DIRS</code> (16 entries):</strong> <code>.git</code>, <code>.hg</code>, <code>.svn</code>, <code>__pycache__</code>, <code>.pytest_cache</code>, <code>.mypy_cache</code>, <code>.ruff_cache</code>, <code>.tox</code>, <code>.nox</code>, <code>.venv</code>, <code>venv</code>, <code>node_modules</code>, <code>dist</code>, <code>build</code>, <code>.eggs</code>, <code>.pdm-build</code>.</li>
+      </ul>
+
+      <h2 id="schema">2. <code>ToolSpec</code> Validation &amp; <code>ToolRegistry</code> Dispatch</h2>
+      <p>
+        <code>ToolSpec</code> (<code>src/tools/schema.py</code>) acts as the single source of truth for both LLM
+        schema generation (<code>to_openai_schema()</code> with <code>"additionalProperties": false</code>) and runtime
+        validation (<code>validate_arguments()</code>):
+      </p>
+      <ul>
+        <li>Rejects non-dict argument payloads and unknown parameter names with the list of valid keys.</li>
+        <li>Treats omitted keys, <code>None</code>, and stringified null sentinels (<code>"null"</code>, <code>"none"</code>, <code>""</code>) as omitted for nullable optional parameters (default <code>None</code>).</li>
+        <li>Explicitly guards Python <code>bool</code> against matching JSON Schema <code>integer</code> or <code>number</code>.</li>
+        <li>Enforces <code>enum</code> allowlists and surfaces missing required parameters clearly.</li>
+      </ul>
+      <p>
+        <code>ToolRegistry.dispatch(name, arguments)</code> never raises exceptions out to the agent loop — unknown
+        tools, <code>ToolValidationError</code>, <code>PathEscapeError</code>, and unhandled runtime exceptions are all
+        wrapped into failed <code>ToolResult</code> objects with wall-clock <code>duration_ms</code> backfilled.
+      </p>
+
+      <h2 id="catalog">3. Complete 6-Tool Reference</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Tool</th><th>Class</th><th>Parameters (req* / default)</th><th>Caps, Safety &amp; Exact Behavior</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>list_dir</code><br><span class="tag tag-green">read-only</span></td>
+              <td><code>ListDirTool</code> / <code>DockerListDirTool</code></td>
+              <td><code>path</code> (<code>"."</code>)<br><code>depth</code> (<code>2</code>, clamped 1–5)</td>
+              <td>BFS traversal up to <code>max_entries=200</code> ignoring <code>DEFAULT_IGNORE_DIRS</code>; dirs sorted first. Redirects to <code>read_file</code> if given a file path.</td>
+            </tr>
+            <tr>
+              <td><code>search_code</code><br><span class="tag tag-green">read-only</span></td>
+              <td><code>SearchCodeTool</code> / <code>DockerSearchCodeTool</code></td>
+              <td><code>pattern</code>* (regex)<br><code>path</code> (<code>"."</code>)<br><code>glob</code> (<code>None</code>)<br><code>max_results</code> (<code>50</code>, 1–200)</td>
+              <td>Local uses <code>rg</code> (15s timeout, POSIX separators, Windows drive-letter rejoin) with pure-Python <code>re</code> fallback. Skips NUL binaries; clamps lines at <code>240</code> chars. <strong>Priority sorting</strong> at repo root: source code (<code>0</code>) &rarr; <code>docs/en/</code> (<code>1</code>) &rarr; other <code>docs/</code> &amp; <code>docs_src/</code> (<code>2</code>).</td>
+            </tr>
+            <tr>
+              <td><code>read_file</code><br><span class="tag tag-green">read-only</span></td>
+              <td><code>ReadFileTool</code> / <code>DockerReadFileTool</code></td>
+              <td><code>path</code>*<br><code>start_line</code> (<code>1</code>)<br><code>end_line</code> (<code>None</code>)</td>
+              <td>Rejects directories and binary files (NUL in first 8192 bytes). Returns 1-based right-aligned line numbers capped at <code>max_lines=220</code> and <code>max_bytes=20_000</code> with footer notes indicating remaining lines.</td>
+            </tr>
+            <tr>
+              <td><code>edit_file</code><br><span class="tag tag-amber">mutating</span></td>
+              <td><code>EditFileTool</code> / <code>DockerEditFileTool</code></td>
+              <td><code>path</code>*<br><code>old_str</code>*<br><code>new_str</code>*</td>
+              <td>Rejects directories, binary files, empty <code>old_str</code>, and no-op edits. Normalizes CRLF during matching and <strong>preserves CRLF</strong> on write. Requires <code>count == 1</code>: on 0 matches returns nearest-line hint; on &gt;1 matches returns line numbers (up to 10). Returns unified diff (<code>n=3</code>) and runs <strong><code>ast.parse()</code> syntax check</strong> on <code>.py</code> files, appending a <code>WARNING: SyntaxError</code> note and <code>metadata.syntax_error=True</code> when broken.</td>
+            </tr>
+            <tr>
+              <td><code>write_file</code><br><span class="tag tag-amber">mutating</span></td>
+              <td><code>WriteFileTool</code> / <code>DockerWriteFileTool</code></td>
+              <td><code>path</code>*<br><code>content</code>*<br><code>overwrite</code> (<code>True</code>)</td>
+              <td>Caps payload at <code>max_bytes=256_000</code>. Creates missing parent dirs and re-verifies sandbox confinement. Returns <code>"Created '...'"</code> or <code>"Overwrote '...'"</code> (used by <code>ReactAgent</code> to populate <code>_created_files</code> for the Verification Gate).</td>
+            </tr>
+            <tr>
+              <td><code>run_shell</code><br><span class="tag tag-amber">mutating</span></td>
+              <td><code>RunShellTool</code> / <code>DockerRunShellTool</code></td>
+              <td><code>command</code>*<br><code>timeout_s</code> (<code>30</code>, capped by <code>max_timeout_s</code>)</td>
+              <td>Injects non-interactive env: <code>CI=true</code>, <code>GIT_TERMINAL_PROMPT=0</code>, <code>PAGER=cat</code>, <code>TERM=dumb</code>, <code>PYTHONUNBUFFERED=1</code> (Docker adds <code>PYTHONDONTWRITEBYTECODE=1</code> and <code>PYTEST_ADDOPTS</code>). Kills full process tree on timeout (<code>taskkill /F /T</code> on Windows; <code>os.killpg</code> on POSIX; GNU <code>timeout -k 5</code> inside Docker). Caps combined output at <code>24_000</code> bytes (1/3 head, 2/3 tail).</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="formatting">4. Shared Formatting &amp; Diagnostic Helpers (<code>src/tools/formatting.py</code>)</h2>
+      <ul>
+        <li><code>cap_head_tail_output(text, max_bytes, *, label="output")</code> — <strong>1/3 head + 2/3 tail</strong> UTF-8 split preserving pytest summaries and stack traces. Shared by local shell, Docker shell, and job verification output capping.</li>
+        <li><code>find_match_lines(text, needle)</code> — locates 1-based line numbers for every duplicate occurrence on ambiguous <code>edit_file</code> calls.</li>
+        <li><code>build_edit_mismatch_hint(text, needle)</code> — searches for the first non-empty line of a failed <code>old_str</code> and suggests up to 5 candidate line numbers.</li>
+        <li><code>format_line_numbered_slice(...)</code> — renders bounded 1-based line-numbered slices with both line and byte caps and structured truncation metadata.</li>
+      </ul>
+
+      <h2 id="docker-tools">5. Docker-Backed Tools &amp; <code>ContainerExecutor</code> (<code>src/tools/docker_tools.py</code>)</h2>
+      <p>
+        All 6 Docker tools reuse the exact <code>_SPEC</code> class attributes from the local tool classes — guaranteeing
+        zero schema drift. Execution is inverted behind the <code>ContainerExecutor</code> protocol:
+      </p>
+      <ul>
+        <li><code>exec_python(script, payload, *, timeout_s=30.0)</code> — passes arguments as JSON over stdin to <code>docker exec -i -w /workspace &lt;id&gt; python3 -c &lt;script&gt;</code> and parses a JSON <code>{ok, output, error, metadata}</code> reply.</li>
+        <li><code>exec_shell(command, *, timeout_s=30.0)</code> — executes <code>timeout -k 5 &lt;eff&gt; sh -c &lt;command&gt;</code> inside <code>/workspace</code> with the non-interactive env plus <code>PYTEST_ADDOPTS=-p no:anyio -W ignore::DeprecationWarning -W ignore::UserWarning -W ignore::pytest.PytestUnknownMarkWarning</code> so agent-phase test runs match verification-phase behavior.</li>
+      </ul>
+      <p>
+        Every inline Python helper includes <code>_PATH_RESOLVE_PREAMBLE</code> enforcing strict confinement to
+        <code>/workspace</code> (rejecting traversal outside <code>/workspace</code> and disallowing root targeting on
+        file ops).
+      </p>
+
+      <h2 id="factory">6. Composition Root (<code>create_default_registry</code>)</h2>
+      <pre><code>def create_default_registry(
+    workspace_root: str | Path,
+    *,
+    allow_shell: bool = True,
+    shell_timeout_s: int = 30,
+    docker_container: str | None = None,
+) -> ToolRegistry:</code></pre>
+      <p>
+        Sets <code>max_shell_timeout = max(shell_timeout_s, min(shell_timeout_s * 2, 120))</code>. When
+        <code>docker_container</code> is provided, registers the 6 <code>Docker*Tool</code> implementations; otherwise
+        binds one shared <code>WorkspaceSandbox</code> to the 6 local tools. Omits <code>run_shell</code> when
+        <code>allow_shell=False</code>.
+      </p>
+
+      <h2 id="contracts">7. Module &amp; Class Contracts</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>File</th><th>Symbols</th><th>Responsibility</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>src/tools/sandbox.py</code></td><td><code>WorkspaceSandbox</code>, <code>PathEscapeError</code>, <code>DEFAULT_IGNORE_DIRS</code></td><td>Canonical root confinement, missing-tail symlink checks, POSIX relative paths, ignore filtering.</td></tr>
+            <tr><td><code>src/tools/schema.py</code></td><td><code>ToolParameter</code>, <code>ToolSpec</code>, <code>ToolResult</code>, <code>BaseTool</code>, <code>ToolValidationError</code></td><td>Declarative schemas, runtime type checks (bool != int), and abstract tool base class.</td></tr>
+            <tr><td><code>src/tools/registry.py</code></td><td><code>ToolRegistry</code></td><td>Unique registration, OpenAI schema export, and exception-safe <code>dispatch()</code>.</td></tr>
+            <tr><td><code>src/tools/formatting.py</code></td><td><code>cap_head_tail_output</code>, <code>find_match_lines</code>, <code>build_edit_mismatch_hint</code>, <code>format_line_numbered_slice</code></td><td>Shared deterministic truncation, diff hints, and line numbering helpers.</td></tr>
+            <tr><td><code>src/tools/filesystem.py</code></td><td><code>ListDirTool</code>, <code>ReadFileTool</code>, <code>EditFileTool</code>, <code>WriteFileTool</code></td><td>Local sandboxed filesystem browsing, reading, CRLF+AST-checked editing, and writing.</td></tr>
+            <tr><td><code>src/tools/search.py</code></td><td><code>SearchCodeTool</code></td><td>Ripgrep + pure-Python regex search with binary skipping and source-first priority sorting.</td></tr>
+            <tr><td><code>src/tools/shell.py</code></td><td><code>RunShellTool</code>, <code>_terminate_process_tree</code></td><td>Non-interactive subprocess runner with OS-specific process-tree kill and 24 KB head/tail cap.</td></tr>
+            <tr><td><code>src/tools/docker_tools.py</code></td><td><code>ContainerExecutor</code>, <code>DockerCLIExecutor</code>, 6 <code>Docker*Tool</code> classes</td><td>In-container execution sharing local <code>_SPEC</code> schemas and <code>/workspace</code> confinement.</td></tr>
+            <tr><td><code>src/tools/factory.py</code></td><td><code>create_default_registry</code></td><td>Single composition root switching cleanly between local and Docker backends.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="diagrams">8. Interactive Diagrams</h2>
+      <div class="callout warn">
+        <strong>Note on diagram scope:</strong> Diagrams show the core local sandbox, registry, and dispatch flow.
+        Docker-backed tools (<code>ContainerExecutor</code>), AST syntax checks on Python edits, source-first search
+        priority sorting, and shared <code>formatting.py</code> helpers are documented in Sections 3–5 above.
+      </div>
       <div class="diagram-panel">
         <div class="diagram-header">
           <strong>Tool Validation, Path Confinement &amp; Execution Sequence</strong>
           <a href="diagrams/tools-sequence.html" target="_blank" rel="noopener">Open Interactive Diagram &#8599;</a>
         </div>
-        <iframe class="diagram-frame" src="diagrams/tools-sequence.html" title="Tools & Sandbox High-Level Sequence Diagram" loading="lazy"></iframe>
+        <iframe class="diagram-frame" src="diagrams/tools-sequence.html" title="Tools &amp; Sandbox High-Level Sequence Diagram" loading="lazy"></iframe>
       </div>
-
-      <h2>Low-Level Design (LLD) Diagram</h2>
       <div class="diagram-panel">
         <div class="diagram-header">
           <strong><code>src/tools/</code> Component &amp; Sandbox LLD</strong>
           <a href="diagrams/tools-lld.html" target="_blank" rel="noopener">Open Interactive Diagram &#8599;</a>
         </div>
-        <iframe class="diagram-frame" src="diagrams/tools-lld.html" title="Tools & Sandbox LLD Diagram" loading="lazy"></iframe>
+        <iframe class="diagram-frame" src="diagrams/tools-lld.html" title="Tools &amp; Sandbox LLD Diagram" loading="lazy"></iframe>
       </div>
-
-      <h2>LLD Class &amp; Interface Contracts</h2>
-      <table>
-        <thead>
-          <tr><th>File &amp; Symbol</th><th>Responsibility</th><th>Key Methods &amp; Invariants</th></tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td><code>src/tools/sandbox.py</code><br><code>WorkspaceSandbox</code></td>
-            <td>Canonical workspace root confinement and ignore-directory filtering.</td>
-            <td><code>resolve_path(raw_path, *, must_exist=False, allow_root=True) -&gt; Path</code> resolves existing ancestors even for new files and raises <code>PathEscapeError</code> on <code>..</code> or symlink escapes.</td>
-          </tr>
-          <tr>
-            <td><code>src/tools/schema.py</code><br><code>ToolParameter</code> / <code>ToolSpec</code> / <code>BaseTool</code></td>
-            <td>Declarative parameter schemas, runtime type checks, and abstract tool contract.</td>
-            <td><code>ToolSpec.to_openai_schema()</code>; <code>validate_arguments()</code> enforces required/unknown keys, enum values, and rejects Python <code>bool</code> for <code>integer</code>/<code>number</code>.</td>
-          </tr>
-          <tr>
-            <td><code>src/tools/registry.py</code><br><code>ToolRegistry</code></td>
-            <td>Single-source-of-truth registry and exception-safe dispatcher.</td>
-            <td><code>register(tool)</code>, <code>to_openai_schemas()</code>, <code>dispatch(name, arguments) -&gt; ToolResult</code> (catches validation/escape errors into actionable failed <code>ToolResult</code>s).</td>
-          </tr>
-          <tr>
-            <td><code>src/tools/filesystem.py</code><br><code>ListDirTool</code>, <code>ReadFileTool</code>, <code>EditFileTool</code>, <code>WriteFileTool</code></td>
-            <td>Bounded workspace browsing, line-numbered reading, exact-match diffs, and file writes.</td>
-            <td><code>ReadFileTool</code> blocks binary files and caps at 250 lines / 24 KB; <code>EditFileTool</code> requires <code>count == 1</code> and returns unified diff; <code>WriteFileTool</code> caps at 256 KB.</td>
-          </tr>
-          <tr>
-            <td><code>src/tools/search.py</code><br><code>SearchCodeTool</code></td>
-            <td>Fast regex/literal code search across non-ignored files.</td>
-            <td>Uses <code>rg</code> when present on <code>PATH</code> with pure-Python <code>re</code> fallback; skips NUL-byte binaries and caps hits at <code>max_results</code>.</td>
-          </tr>
-          <tr>
-            <td><code>src/tools/shell.py</code><br><code>RunShellTool</code></td>
-            <td>Non-interactive bounded subprocess execution inside workspace root.</td>
-            <td>Injects <code>CI=true</code>, <code>GIT_TERMINAL_PROMPT=0</code>, <code>PAGER=cat</code>; kills entire process tree on timeout (<code>taskkill /F /T</code> on Windows, <code>os.killpg</code> on POSIX); head/tail output cap at 24 KB.</td>
-          </tr>
-          <tr>
-            <td><code>src/tools/factory.py</code><br><code>create_default_registry</code></td>
-            <td>Default composition root for the 6 developer tools.</td>
-            <td><code>create_default_registry(workspace_root, *, allow_shell=True, shell_timeout_s=30) -&gt; ToolRegistry</code>.</td>
-          </tr>
-        </tbody>
-      </table>
     </main>
   </div>
 </body>
