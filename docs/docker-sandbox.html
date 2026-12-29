@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Docker Sandbox &amp; Task Execution — Docs</title>
+  <title>Docker Sandbox — Developer Agent Docs</title>
   <link rel="stylesheet" href="../assets/style.css">
 </head>
 <body>
@@ -11,7 +11,7 @@
     <aside class="sidebar">
       <div class="brand">Developer Agent</div>
       <div class="brand-sub">Zero-Framework Engineering Docs</div>
-      <div class="nav-section">Documentation</div>
+      <div class="nav-section">Core Architecture</div>
       <ul class="nav-list">
         <li><a href="index.html">Architecture Overview</a></li>
         <li><a href="llm-client.html">Remote LLM Client</a></li>
@@ -19,12 +19,21 @@
         <li><a href="prompt-builder.html">Prompt Builder</a></li>
         <li><a href="memory-management.html">Memory Management</a></li>
         <li><a href="tools-execution.html">Tools &amp; Sandbox</a></li>
+      </ul>
+      <div class="nav-section">Evaluation &amp; Runtime</div>
+      <ul class="nav-list">
         <li><a href="evaluation-harness.html">Evaluation Harness</a></li>
         <li><a href="docker-sandbox.html" class="active">Docker Sandbox</a></li>
+      </ul>
+      <div class="nav-section">Platform &amp; UI</div>
+      <ul class="nav-list">
+        <li><a href="observability-and-jobs.html">Observability &amp; Jobs</a></li>
+        <li><a href="api-and-portal.html">FastAPI &amp; Web Portal</a></li>
       </ul>
       <div class="nav-section">Cross Links</div>
       <ul class="nav-list">
         <li><a href="../plan/evaluation-harness.html">Component Plan &rarr;</a></li>
+        <li><a href="../plan/index.html">Master Roadmap</a></li>
         <li><a href="../eval-data/index.html">Eval Data Registry</a></li>
       </ul>
     </aside>
@@ -33,141 +42,150 @@
       <div class="breadcrumbs"><a href="index.html">Docs</a> / Docker Sandbox</div>
       <h1>Docker Sandbox &amp; Task Execution Pipeline <span class="badge badge-done">Implemented</span></h1>
       <p class="lead">
-        Isolated competition-compatible Linux container environment in <code>docker/</code>,
-        <code>src/eval/docker_sandbox.py</code>, and <code>src/tools/docker_tools.py</code>.
-        Every benchmark task copies its repository snapshot into an ephemeral Docker container,
-        executes all agent tools and tests inside <code>/workspace</code>, and keeps host dataset snapshots immutable.
+        Competition-compatible isolated Linux container runtime spanning <code>docker/</code>,
+        <code>src/eval/docker_sandbox.py</code>, and <code>src/tools/docker_tools.py</code>. Copies immutable
+        repository snapshots into ephemeral <code>python:3.13-slim</code> containers, mounts optional offline
+        wheels read-only at <code>/wheels</code>, enables bridge networking for PyPI fallbacks, auto-syncs
+        dependencies between execution and verification containers, and keeps host datasets strictly untouched.
       </p>
+
+      <div class="meta-grid">
+        <div class="meta-card"><div class="meta-label">Base Image</div><div class="meta-value">python:3.13-slim</div></div>
+        <div class="meta-card"><div class="meta-label">Image Tag</div><div class="meta-value">devagent-sandbox:latest</div></div>
+        <div class="meta-card"><div class="meta-label">Resources</div><div class="meta-value">4g RAM / 2 CPUs</div></div>
+        <div class="meta-card"><div class="meta-label">Network Mode</div><div class="meta-value">bridge (internet enabled)</div></div>
+        <div class="meta-card"><div class="meta-label">Integration Test</div><div class="meta-value">test_docker_sandbox.py</div></div>
+      </div>
 
       <div class="callout">
         <strong>Core Isolation Invariant:</strong> Host dataset snapshots under
-        <code>eval-data/dataset/snapshots/</code> are <strong>never bind-mounted</strong> into any container.
-        Files are copied in via <code>docker cp</code> so agent edits, git resets, and test artifacts
-        can never mutate the dataset on disk.
+        <code>eval-data/dataset/snapshots/</code> are <strong>never bind-mounted</strong> into any container. Files
+        are copied in via <code>docker cp</code> (directory or <code>.tgz</code> archive extracted inside
+        <code>/workspace</code>). Only the optional wheels cache (<code>eval-data/dataset/wheels</code>) is mounted
+        read-only (<code>:ro</code>) at <code>/wheels</code>.
       </div>
 
-      <h2>1. Competition Docker Image Setup (<code>docker/</code>)</h2>
-      <p>
-        The sandbox image mirrors the competition runtime environment defined in <code>docker/Dockerfile.sandbox</code>
-        (and <code>docker/Dockerfile.public</code> when offline <code>wheels/</code> are present):
-      </p>
-      <table>
-        <thead>
-          <tr><th>Component</th><th>Configuration</th><th>Purpose</th></tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td><strong>Base Image</strong></td>
-            <td><code>python:3.13-slim</code></td>
-            <td>Matches Python 3.13 evaluation target.</td>
-          </tr>
-          <tr>
-            <td><strong>System Packages</strong></td>
-            <td><code>git</code>, <code>patch</code>, <code>protobuf-compiler</code>, <code>pigz</code></td>
-            <td>Required for git checkout/diff capture, patch application, and repo builds.</td>
-          </tr>
-          <tr>
-            <td><strong>Python Tooling</strong></td>
-            <td><code>pytest</code>, <code>pytest-timeout==2.1.0</code>, <code>typer</code>, <code>pdm-backend</code>, <code>setuptools</code>, <code>wheel</code>, <code>poetry-core</code>, <code>hatchling</code>, <code>flit-core</code>, <code>editables</code></td>
-            <td>Supports test execution and PEP-517 editable/package builds inside the sandbox.</td>
-          </tr>
-          <tr>
-            <td><strong>Compatibility Shims</strong></td>
-            <td><code>docker/imp.py</code>, <code>docker/telnetlib.py</code></td>
-            <td>Copied into <code>/usr/local/lib/python3.13/site-packages/</code> for legacy repo imports removed in Python 3.13.</td>
-          </tr>
-          <tr>
-            <td><strong>Git &amp; Workspace Defaults</strong></td>
-            <td><code>WORKDIR /workspace</code>, <code>TEST_TMPDIR=/tmp</code>, global git user config</td>
-            <td>Ensures non-interactive git operations and consistent working directory.</td>
-          </tr>
-          <tr>
-            <td><strong>Resource Limits</strong></td>
-            <td><code>--memory 4g --cpus 2</code></td>
-            <td>Bounds container memory and CPU usage per task instance.</td>
-          </tr>
-        </tbody>
-      </table>
+      <nav class="toc" aria-label="On this page">
+        <div class="toc-title">On This Page</div>
+        <ul class="toc-list">
+          <li><a href="#images">1. Sandbox Images &amp; Pre-Installed Dependencies</a></li>
+          <li><a href="#config">2. DockerConfig Defaults</a></li>
+          <li><a href="#lifecycle">3. Two-Container Execution Lifecycle</a></li>
+          <li><a href="#setup">4. Environment Setup &amp; ABI-Aware Wheel Fallback</a></li>
+          <li><a href="#pkg-sync">5. Package Snapshot, Diff &amp; Exec&rarr;Verify Sync</a></li>
+          <li><a href="#env-consistency">6. PYTEST_ADDOPTS &amp; Git Exclude Rules</a></li>
+          <li><a href="#commands">7. Build, Run &amp; Verification Commands</a></li>
+        </ul>
+      </nav>
 
-      <h3>Building and Checking the Image</h3>
+      <h2 id="images">1. Sandbox Images &amp; Pre-Installed Dependencies (<code>docker/</code>)</h2>
       <p>
-        <code>DockerSandboxManager.ensure_image()</code> automatically checks for <code>devagent-sandbox:latest</code>
-        and builds it if absent. You can also build or verify it manually:
+        Two Dockerfiles share an identical base toolset: <code>docker/Dockerfile.sandbox</code> (used automatically by
+        <code>DockerSandboxManager.ensure_image()</code>) and <code>docker/Dockerfile.public</code> (adds
+        <code>COPY wheels/ /wheels/</code> for self-contained offline public evaluation images).
       </p>
-      <pre><code># Build the competition sandbox image
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Layer</th><th>Contents</th><th>Purpose</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><strong>Base Image</strong></td><td><code>python:3.13-slim</code></td><td>Matches Python 3.13 evaluation target.</td></tr>
+            <tr><td><strong>System Packages</strong></td><td><code>git</code>, <code>patch</code>, <code>protobuf-compiler</code>, <code>pigz</code></td><td>Git checkout/diff capture, patch application, protobuf builds, fast decompression.</td></tr>
+            <tr><td><strong>Core &amp; Build Tooling</strong></td><td><code>pytest</code>, <code>pytest-timeout==2.1.0</code>, <code>typer</code>, <code>pdm-backend</code>, <code>setuptools</code>, <code>wheel</code>, <code>poetry-core</code>, <code>hatchling</code>, <code>flit-core</code>, <code>editables</code></td><td>PEP-517 editable package builds and timeout-bounded pytest runs.</td></tr>
+            <tr><td><strong>Pre-Installed Optional Test Deps</strong></td><td><code>h11</code>, <code>inline-snapshot</code>, <code>dirty-equals</code>, <code>ujson</code>, <code>orjson</code>, <code>python-multipart</code>, <code>PyJWT</code>, <code>pydantic-settings</code>, <code>email-validator</code>, <code>uvicorn</code>, <code>PyYAML</code>, <code>sqlalchemy</code>, <code>sqlmodel</code>, <code>strawberry-graphql</code>, <code>a2wsgi</code>, <code>pwdlib[argon2]</code>, <code>flask</code></td><td>Eliminates slow repeated installs for common FastAPI / Python benchmark suites.</td></tr>
+            <tr><td><strong>Python 3.13 Shims</strong></td><td><code>docker/imp.py</code>, <code>docker/telnetlib.py</code></td><td>Copied to <code>/usr/local/lib/python3.13/site-packages/</code> to support legacy imports removed in Python 3.13.</td></tr>
+            <tr><td><strong>Git &amp; Env Defaults</strong></td><td><code>WORKDIR /workspace</code>, <code>TEST_TMPDIR=/tmp</code>, global git user/email/<code>init.defaultBranch main</code>/<code>safe.directory /workspace</code></td><td>Non-interactive git operations without safe-directory warnings.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="config">2. <code>DockerConfig</code> Defaults (<code>src/eval/docker_sandbox.py</code>)</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Field</th><th>Default</th><th>Description</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>image</code></td><td><code>"devagent-sandbox:latest"</code></td><td>Local Docker tag inspected / built automatically if missing.</td></tr>
+            <tr><td><code>dockerfile_path</code></td><td><code>Path("docker/Dockerfile.sandbox")</code></td><td>Dockerfile used by <code>ensure_image()</code>.</td></tr>
+            <tr><td><code>docker_context_dir</code></td><td><code>Path("docker")</code></td><td>Build context containing shims and Dockerfiles.</td></tr>
+            <tr><td><code>memory_limit</code> / <code>cpus</code></td><td><code>"4g"</code> / <code>"2"</code></td><td>Per-container memory and CPU caps passed to <code>docker run</code>.</td></tr>
+            <tr><td><code>container_workspace</code></td><td><code>"/workspace"</code></td><td>Working directory for all copied snapshots, tools, and tests.</td></tr>
+            <tr><td><code>network_mode</code></td><td><code>"bridge"</code></td><td>Enables outbound internet inside containers for PyPI fallback installs when offline wheels are missing.</td></tr>
+            <tr><td><code>wheels_dir</code></td><td><code>Path("eval-data/dataset/wheels")</code></td><td>When directory exists on host, mounted read-only at <code>/wheels:ro</code>.</td></tr>
+            <tr><td><code>setup_script_path</code></td><td><code>Path("eval-data/dataset/sandbox/setup.py")</code></td><td>Optional dataset setup helper copied temporarily to <code>/tmp/swe_setup.py</code> and deleted after running.</td></tr>
+            <tr><td><code>auto_start_docker_desktop</code></td><td><code>True</code></td><td>On Windows, launches <code>Docker Desktop.exe</code> automatically if daemon probe fails.</td></tr>
+            <tr><td><code>startup_timeout_s</code></td><td><code>45</code></td><td>Polling window waiting for Docker Desktop daemon readiness.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="lifecycle">3. Two-Container Execution Lifecycle</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Stage</th><th>Method</th><th>Details</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>1. Daemon &amp; Image</td><td><code>ensure_docker_ready()</code> + <code>ensure_image()</code></td><td>Probes <code>docker info --format "{{.ServerVersion}}"</code>. Auto-starts Docker Desktop on Windows if needed (up to 45s). Builds <code>devagent-sandbox:latest</code> (600s timeout) if missing.</td></tr>
+            <tr><td>2. Container A Start</td><td><code>start_container("devagent_task")</code></td><td><code>docker run -d --rm --memory 4g --cpus 2 --network bridge [-v &lt;wheels&gt;:/wheels:ro] -w /workspace devagent-sandbox:latest sleep infinity</code>.</td></tr>
+            <tr><td>3. Copy &amp; Git Reset</td><td><code>copy_snapshot_to_container()</code></td><td>Copies dir contents or extracts <code>.tgz</code> archive with <code>tar --no-same-owner -xzf</code>. Validates <code>base_commit</code> against <code>^[a-zA-Z0-9._/~^-]+$</code>, runs <code>git config core.filemode false</code>, <code>git reset --hard</code>, <code>git clean -fd</code>.</td></tr>
+            <tr><td>4. Agent-Phase Setup</td><td><code>setup_container_environment(..., configure_pytest=False)</code></td><td>Installs git exclude rules, editable package, and compatible offline wheels. <strong>Skips</strong> mutating <code>pytest.ini</code>/<code>conftest.py</code> so agent <code>git diff</code> stays clean. Snapshots baseline installed packages.</td></tr>
+            <tr><td>5. Agent Run &amp; Snapshot</td><td><code>create_default_registry(..., docker_container=cid)</code></td><td>Builds Layer 2 <code>EnvironmentSnapshot</code> inside <code>/workspace</code> via <code>build_environment_snapshot()</code>. All 6 tools execute via <code>DockerCLIExecutor</code>.</td></tr>
+            <tr><td>6. Capture &amp; Teardown A</td><td><code>capture_git_diff()</code> + <code>capture_docker_new_packages()</code> + <code>stop_container()</code></td><td>Captures <code>git add -N . &amp;&amp; git diff --binary</code> and newly installed/upgraded non-editable packages, then force-removes Container A (<code>docker rm -f</code>).</td></tr>
+            <tr><td>7. Container B Verify</td><td><code>TaskWorkspaceManager._verify_patch_docker()</code></td><td>Starts fresh Container B, copies clean snapshot, applies <code>agent_patch</code> and <code>task.test_patch</code>, runs <code>setup_container_environment(..., configure_pytest=True)</code>, installs all synced <code>extra_packages</code> (with per-package fallback if bulk install fails), runs scoped pytest with missing-module auto-install retries until no new resolvable modules remain, and removes Container B.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="setup">4. Environment Setup &amp; ABI-Aware Wheel Fallback</h2>
+      <p>
+        When <code>eval-data/dataset/sandbox/setup.py</code> is present, <code>setup_container_environment()</code>
+        runs an ABI-aware wrapper inside the container:
+      </p>
+      <ul>
+        <li>Filters out incompatible CPython ABI wheels (for example, skips <code>cp312</code> wheels on Python 3.13 unless <code>abi3</code>).</li>
+        <li>Prefers the highest semver and pure-Python <code>py3</code>/<code>py2.py3</code> wheels when multiple candidates exist.</li>
+        <li>Collects dependencies from <code>pyproject.toml</code> and <code>requirements*.txt</code>, skipping packages already installed.</li>
+        <li>Attempts one fast bulk <code>pip install --no-index --find-links=/wheels --no-build-isolation</code>; if it fails, falls back to <strong>per-wheel installation</strong> and finally <code>--no-deps</code> so a single missing transitive wheel (e.g. <code>h11</code>) never blocks installing the rest of the repo's dependencies.</li>
+        <li>Always cleans up <code>/tmp/swe_setup.py</code> on exit.</li>
+      </ul>
+
+      <h2 id="pkg-sync">5. Package Snapshot, Diff &amp; Exec&rarr;Verify Sync</h2>
+      <ul>
+        <li><code>snapshot_installed_packages(container_id)</code> queries <code>importlib.metadata.distributions()</code>, normalizing names with <code>re.sub(r'[-_.]+', '-', name).lower()</code> and skipping editable / <code>/workspace</code> installs via <code>direct_url.json</code>.</li>
+        <li><code>diff_installed_packages(before, after)</code> emits sorted <code>name==version</code> specs for any newly installed or upgraded package during Container A execution.</li>
+        <li><code>install_packages_in_container()</code> runs <code>python3 -m pip install --no-input --prefer-binary</code> with <code>--find-links=/wheels</code> (when mounted) and allows PyPI fallback over <code>bridge</code> network.</li>
+      </ul>
+
+      <h2 id="env-consistency">6. <code>PYTEST_ADDOPTS</code> &amp; Git Exclude Rules</h2>
+      <p>
+        To keep agent-phase test runs aligned with verification-phase behavior and prevent cache artifacts from
+        polluting <code>git diff</code>:
+      </p>
+      <ul>
+        <li><code>DockerCLIExecutor.exec_shell()</code> sets <code>PYTHONDONTWRITEBYTECODE=1</code> and <code>PYTEST_ADDOPTS=-p no:anyio -W ignore::DeprecationWarning -W ignore::UserWarning -W ignore::pytest.PytestUnknownMarkWarning</code> alongside the standard non-interactive env vars.</li>
+        <li>Every container writes <code>_DEFAULT_GIT_EXCLUDE_RULES</code> to <code>.git/info/exclude</code>: <code>__pycache__/</code>, <code>*.pyc</code>, <code>.pytest_cache/</code>, <code>*.egg-info/</code>, <code>.pdm-build/</code>, <code>build/</code>, <code>dist/</code>, <code>.coverage</code>.</li>
+        <li>Both <code>DockerSandboxManager.exec_in_container()</code> and <code>DockerCLIExecutor.exec_shell()</code> wrap commands in container-side GNU <code>timeout -k 5 &lt;eff_timeout&gt; sh -c &lt;command&gt;</code> with a +10s host subprocess timeout buffer.</li>
+      </ul>
+
+      <h2 id="commands">7. Build, Run &amp; Verification Commands</h2>
+      <pre><code># Build the competition sandbox image manually (also auto-built by ensure_image)
 docker build -t devagent-sandbox:latest -f docker/Dockerfile.sandbox docker/
 
-# Verify Docker daemon and image
+# Verify Docker daemon &amp; image
 docker info --format "{{.ServerVersion}}"
-docker image inspect devagent-sandbox:latest</code></pre>
+docker image inspect devagent-sandbox:latest
 
-      <h2>2. End-to-End Task Execution Lifecycle</h2>
-      <p>
-        Both <code>EvalRunner</code> (<code>src/eval/runner.py</code>) and <code>JobExecutor</code>
-        (<code>src/jobs/executor.py</code>) orchestrate each task across four deterministic stages:
-      </p>
-      <table>
-        <thead>
-          <tr><th>Stage</th><th>Module / Method</th><th>What Happens</th></tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td><strong>1. Ensure Docker Is Up</strong></td>
-            <td><code>DockerSandboxManager.ensure_docker_ready()</code></td>
-            <td>Probes <code>docker info</code>. On Windows, if Docker Desktop is not yet running, launches <code>Docker Desktop.exe</code> and polls up to <code>startup_timeout_s=45s</code> until the daemon responds. Calls <code>ensure_image()</code> to verify or build <code>devagent-sandbox:latest</code>.</td>
-          </tr>
-          <tr>
-            <td><strong>2. Start Container A &amp; Copy Snapshot</strong></td>
-            <td><code>TaskWorkspaceManager.open_docker_workspace(task)</code></td>
-            <td>Starts a detached container (<code>docker run -d --rm --memory 4g --cpus 2 -w /workspace devagent-sandbox:latest sleep infinity</code>). Copies <code>eval-data/dataset/snapshots/&lt;repo&gt;/.</code> into <code>&lt;container&gt;:/workspace</code> via <code>docker cp</code>, then runs <code>git config core.filemode false</code>, <code>git reset --hard &lt;base_commit_or_HEAD&gt;</code>, and <code>git clean -fd</code> inside the container.</td>
-          </tr>
-          <tr>
-            <td><strong>3. Execute Agent Inside Sandbox</strong></td>
-            <td><code>create_default_registry(..., docker_container=container_id)</code></td>
-            <td>Inspects container OS, Python version, and <code>/workspace</code> tree via <code>build_docker_environment_snapshot()</code> for Layer 2 prompt context. All 6 tools (<code>list_dir</code>, <code>search_code</code>, <code>read_file</code>, <code>edit_file</code>, <code>write_file</code>, <code>run_shell</code>) execute directly inside Container A via <code>docker exec</code>.</td>
-          </tr>
-          <tr>
-            <td><strong>4. Capture Patch &amp; Teardown</strong></td>
-            <td><code>capture_docker_git_diff(container_id)</code></td>
-            <td>Runs <code>git add -N . &amp;&amp; git diff --binary</code> inside Container A to capture all edits and newly created files, then destroys Container A (<code>docker rm -f</code>).</td>
-          </tr>
-          <tr>
-            <td><strong>5. Hermetic Verification (Container B)</strong></td>
-            <td><code>TaskWorkspaceManager._verify_patch_docker(task, agent_patch)</code></td>
-            <td>Starts a fresh second container (Container B), copies a clean snapshot from <code>eval-data/dataset/snapshots/</code>, applies <code>agent_patch</code> and ground-truth <code>task.test_patch</code> via <code>git apply --whitespace=nowarn -</code>, runs <code>python3 -m pytest</code> on target test files, and destroys Container B.</td>
-          </tr>
-        </tbody>
-      </table>
+# Run evaluation harness in Docker sandboxes (default)
+.\.venv\Scripts\python.exe -m src.eval --tasks eval-data/dataset/tasks.jsonl --snapshots eval-data/dataset/snapshots
 
-      <h2>3. In-Container Tool Execution (<code>src/tools/docker_tools.py</code>)</h2>
-      <p>
-        When <code>docker_container</code> is passed to <code>create_default_registry()</code>, the agent receives
-        Docker-backed tools sharing the exact same <code>ToolSpec</code> schemas as local tools:
-      </p>
-      <ul>
-        <li><code>DockerListDirTool</code>, <code>DockerReadFileTool</code>, <code>DockerEditFileTool</code>, <code>DockerWriteFileTool</code>, and <code>DockerSearchCodeTool</code> run path-confined Python helpers inside <code>/workspace</code> (rejecting any <code>..</code> traversal outside <code>/workspace</code>).</li>
-        <li><code>DockerRunShellTool</code> executes shell commands inside <code>/workspace</code> via <code>docker exec</code> with non-interactive environment variables (<code>CI=true</code>, <code>GIT_TERMINAL_PROMPT=0</code>, <code>PAGER=cat</code>, <code>TERM=dumb</code>, <code>PYTHONUNBUFFERED=1</code>) and strict timeout caps.</li>
-      </ul>
-
-      <h2>4. Dataset Snapshot Safety Rules</h2>
-      <ul>
-        <li><strong>Read-Only Source:</strong> <code>eval-data/dataset/snapshots/</code> is only read by <code>docker cp</code> on the host. No container ever mounts <code>eval-data/</code>.</li>
-        <li><strong>Clean Base Commit Checkout:</strong> Git reset/clean happens strictly inside <code>/workspace</code> inside the container after copying.</li>
-        <li><strong>Two-Container Separation:</strong> Agent execution (Container A) and test verification (Container B) never share a container or filesystem, preventing the agent from tampering with verification tests.</li>
-      </ul>
-
-      <h2>5. Running Tasks &amp; Tests with the Docker Sandbox</h2>
-      <pre><code># Run evaluation harness inside Docker sandboxes (default)
-.venv\Scripts\python.exe -m src.eval --tasks eval-data/dataset/tasks.jsonl --snapshots eval-data/dataset/snapshots
-
-# Opt out to run directly on host (local dev / debugging only)
-.venv\Scripts\python.exe -m src.eval --no-docker
-
-# Run the Docker sandbox integration test (verifies snapshot immutability + Container A/B lifecycle)
-.venv\Scripts\python.exe -m pytest tests/test_docker_sandbox.py -v</code></pre>
-      <p>
-        In the Web UI / Jobs pipeline (<code>src/jobs/executor.py</code>), Mode B benchmark tasks loaded from
-        <code>eval-data/dataset/</code> automatically instantiate <code>TaskWorkspaceManager(..., use_docker=True)</code>.
+# Run Docker sandbox integration test (verifies snapshot immutability + Container A/B lifecycle)
+.\.venv\Scripts\python.exe -m pytest tests/test_docker_sandbox.py -v</code></pre>
+      <p class="small-note">
+        In the Web Portal Jobs pipeline (<code>src/jobs/executor.py</code>), Mode B benchmark tasks (no custom
+        <code>workspace_path</code>) automatically run with <code>TaskWorkspaceManager(..., use_docker=True)</code>.
       </p>
     </main>
   </div>

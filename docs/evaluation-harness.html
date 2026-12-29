@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Evaluation Harness — Docs</title>
+  <title>Evaluation Harness — Developer Agent Docs</title>
   <link rel="stylesheet" href="../assets/style.css">
 </head>
 <body>
@@ -11,7 +11,7 @@
     <aside class="sidebar">
       <div class="brand">Developer Agent</div>
       <div class="brand-sub">Zero-Framework Engineering Docs</div>
-      <div class="nav-section">Documentation</div>
+      <div class="nav-section">Core Architecture</div>
       <ul class="nav-list">
         <li><a href="index.html">Architecture Overview</a></li>
         <li><a href="llm-client.html">Remote LLM Client</a></li>
@@ -19,12 +19,21 @@
         <li><a href="prompt-builder.html">Prompt Builder</a></li>
         <li><a href="memory-management.html">Memory Management</a></li>
         <li><a href="tools-execution.html">Tools &amp; Sandbox</a></li>
+      </ul>
+      <div class="nav-section">Evaluation &amp; Runtime</div>
+      <ul class="nav-list">
         <li><a href="evaluation-harness.html" class="active">Evaluation Harness</a></li>
         <li><a href="docker-sandbox.html">Docker Sandbox</a></li>
+      </ul>
+      <div class="nav-section">Platform &amp; UI</div>
+      <ul class="nav-list">
+        <li><a href="observability-and-jobs.html">Observability &amp; Jobs</a></li>
+        <li><a href="api-and-portal.html">FastAPI &amp; Web Portal</a></li>
       </ul>
       <div class="nav-section">Cross Links</div>
       <ul class="nav-list">
         <li><a href="../plan/evaluation-harness.html">Component Plan &rarr;</a></li>
+        <li><a href="../plan/index.html">Master Roadmap</a></li>
         <li><a href="../eval-data/index.html">Eval Data Registry</a></li>
       </ul>
     </aside>
@@ -33,11 +42,190 @@
       <div class="breadcrumbs"><a href="index.html">Docs</a> / Evaluation Harness</div>
       <h1>Evaluation Harness &amp; Telemetry <span class="badge badge-done">Implemented</span></h1>
       <p class="lead">
-        Hermetic benchmark execution and telemetry reporting system in <code>src/eval/</code> for evaluating
-        patch correctness, step efficiency, token usage, TTFT, and failure taxonomy against <code>tasks.jsonl</code>.
+        Two-phase hermetic benchmark evaluation system in <code>src/eval/</code> supporting both
+        <strong>Docker sandbox isolation</strong> (default) and local temp-clone execution (<code>--no-docker</code>).
+        Strictly separates agent execution from ground-truth test verification, auto-syncs packages installed during
+        the agent phase, retries missing test-only imports, classifies failures into a 9-category taxonomy, and
+        outputs replayable JSONL trajectories, <code>summary.json</code>, and standalone <code>report.html</code>.
       </p>
 
-      <h2>High-Level Sequence Diagram</h2>
+      <div class="meta-grid">
+        <div class="meta-card"><div class="meta-label">Package</div><div class="meta-value">src/eval/</div></div>
+        <div class="meta-card"><div class="meta-label">Execution Mode</div><div class="meta-value">Docker (default) / Host</div></div>
+        <div class="meta-card"><div class="meta-label">Snapshot Formats</div><div class="meta-value">.tgz / .tar.gz / dir</div></div>
+        <div class="meta-card"><div class="meta-label">Failure Taxonomy</div><div class="meta-value">9 categories</div></div>
+        <div class="meta-card"><div class="meta-label">Tests</div><div class="meta-value">test_eval.py (3) + docker (1)</div></div>
+      </div>
+
+      <nav class="toc" aria-label="On this page">
+        <div class="toc-title">On This Page</div>
+        <ul class="toc-list">
+          <li><a href="#pipeline">1. Two-Phase Hermetic Evaluation Pipeline</a></li>
+          <li><a href="#snapshots">2. Snapshot Resolution &amp; Git Normalization</a></li>
+          <li><a href="#verification">3. Ground-Truth Patch Verification &amp; Dep Auto-Sync</a></li>
+          <li><a href="#taxonomy">4. Failure Taxonomy &amp; classify_failure()</a></li>
+          <li><a href="#loader">5. Task Loader &amp; Standard ID Mapping</a></li>
+          <li><a href="#reporter">6. Outputs: JSONL, summary.json &amp; report.html</a></li>
+          <li><a href="#contracts">7. Module &amp; Protocol Contracts</a></li>
+          <li><a href="#cli">8. Evaluation CLI Reference</a></li>
+          <li><a href="#diagrams">9. Interactive Diagrams</a></li>
+        </ul>
+      </nav>
+
+      <h2 id="pipeline">1. Two-Phase Hermetic Evaluation Pipeline</h2>
+      <p>
+        <code>EvalRunner._run_single_task(task)</code> guarantees zero leakage of ground-truth artifacts and zero
+        cross-task state contamination:
+      </p>
+      <ol class="step-list">
+        <li class="step-item">
+          <strong class="step-head">Phase A — Isolated Agent Execution (Container A or Temp Dir)</strong>
+          <p>
+            Opens a clean checkout via <code>open_docker_workspace(task)</code> (default) or
+            <code>open_task_workspace(task)</code> (<code>--no-docker</code>). Builds a fresh
+            <code>ReactAgent</code> through the injected <code>AgentFactory</code> and passes
+            <strong>only</strong> <code>task.problem_statement</code> (never <code>patch</code>,
+            <code>test_patch</code>, or <code>hints_text</code>).
+          </p>
+        </li>
+        <li class="step-item">
+          <strong class="step-head">Capture Patch &amp; Newly Installed Packages</strong>
+          <p>
+            Runs <code>git add -N . &amp;&amp; git diff --binary</code> so newly written files are included in
+            <code>generated_patch</code>. In Docker mode, also diffs installed non-editable Python packages against the
+            post-setup baseline (<code>capture_docker_new_packages()</code>) so packages installed during execution
+            can be synced to verification. Container A / temp dir is then torn down unconditionally.
+          </p>
+        </li>
+        <li class="step-item">
+          <strong class="step-head">Phase B — Hermetic Verification (Fresh Container B or Temp Dir)</strong>
+          <p>
+            Unless <code>--no-verify</code> is set, starts a brand-new clean workspace from the immutable snapshot,
+            applies <code>generated_patch</code> and then ground-truth <code>task.test_patch</code> via
+            <code>git apply --whitespace=nowarn -</code>, runs <code>pytest</code> scoped to the test files modified
+            by <code>test_patch</code>, and tears down Container B / temp dir.
+          </p>
+        </li>
+        <li class="step-item">
+          <strong class="step-head">Classify, Record Trajectory &amp; Aggregate Summary</strong>
+          <p>
+            Maps outcome to <code>FailureCategory</code> via <code>classify_failure()</code>, writes
+            <code>trajectories/&lt;safe_id&gt;.jsonl</code>, and after all tasks finishes writes
+            <code>summary.json</code> and <code>report.html</code> (Pass@1 rate, avg/p95 steps, token sums, avg TTFT,
+            avg wall time, failure breakdown).
+          </p>
+        </li>
+      </ol>
+
+      <h2 id="snapshots">2. Snapshot Resolution &amp; Git Normalization</h2>
+      <p>
+        <code>TaskWorkspaceManager.resolve_snapshot_path(repo_slug, instance_id)</code> resolves immutable snapshots
+        in this exact lookup order:
+      </p>
+      <ol>
+        <li>Archive matching <code>&lt;snapshots_dir&gt;/&lt;instance_id&gt;.tgz</code> or <code>.tar.gz</code> (extracted with <code>tarfile.extractall(..., filter="data")</code> locally or <code>tar --no-same-owner -xzf</code> in Docker).</li>
+        <li>Directory matching <code>org__repo</code>, <code>org_repo</code>, <code>org/repo</code>, or short repo name <code>repo</code>.</li>
+      </ol>
+      <p>
+        After copying/extracting, runs <code>git config core.filemode false</code> (prevents Windows POSIX bit noise),
+        resolves <code>base_commit</code> if present in shallow history (falling back to <code>HEAD</code>), and executes
+        <code>git reset --hard &lt;ref&gt;</code> + <code>git clean -fd</code>. On Windows teardown,
+        <code>_force_remove_readonly()</code> clears read-only attributes on <code>.git</code> pack files so
+        <code>shutil.rmtree</code> never hits <code>PermissionError</code>.
+      </p>
+
+      <h2 id="verification">3. Ground-Truth Patch Verification &amp; Dep Auto-Sync</h2>
+      <ul>
+        <li><strong>LF Line-Ending Preservation:</strong> <code>_run_git()</code> and <code>apply_patch_in_container()</code> normalize patches to LF with a trailing newline before piping over stdin.</li>
+        <li><strong>Scoped Target Test Selection:</strong> When no custom <code>test_command</code> is passed, <code>_extract_test_files(test_patch)</code> scans <code>+++ b/...</code> lines, preferring <code>test_*.py</code> / <code>*_test.py</code> files, with a fallback to non-<code>conftest.py</code> files under <code>tests/</code> or <code>test/</code>.</li>
+        <li><strong>Exec &rarr; Verify Dependency Auto-Sync (Docker):</strong> Any non-editable package installed or upgraded inside Container A is passed as <code>extra_packages</code> and installed inside Container B after <code>setup_container_environment(..., configure_pytest=True)</code> (falling back to per-package install if the bulk <code>pip install</code> fails so one failing package never blocks the rest).</li>
+        <li><strong>Automatic Missing-Module Retry (Docker):</strong> Retries pytest with no fixed iteration cap until no new resolvable missing modules remain. If exit code is <code>1</code> or <code>2</code>, parses output via <code>_extract_missing_modules()</code> matching both <code>ModuleNotFoundError: No module named '...'</code> and <code>AssertionError: &lt;pkg&gt; must be installed</code> (e.g. optional <code>ujson</code>/<code>orjson</code>/<code>inline_snapshot</code>), installs matching packages (replacing <code>_</code> with <code>-</code>), and retries pytest. Stops as soon as pytest exits with another code, no unattempted missing modules remain, or none of the newly attempted modules install successfully.</li>
+      </ul>
+
+      <h2 id="taxonomy">4. Failure Taxonomy &amp; <code>classify_failure()</code></h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Category</th><th>Condition / Precedence</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>setup_error</code></td><td>Exception raised during snapshot lookup, Docker start, git checkout, or workspace setup.</td></tr>
+            <tr><td><code>none</code></td><td>Ground-truth verification passed (or completed normally under <code>--no-verify</code>).</td></tr>
+            <tr><td><code>loop_stall</code></td><td>Agent halted with <code>AgentStatus.STALLED</code> (repeat, cycle, or window limit).</td></tr>
+            <tr><td><code>max_steps</code></td><td>Agent exhausted <code>max_steps</code> before concluding.</td></tr>
+            <tr><td><code>context_overflow</code></td><td><code>AgentStatus.ERROR</code> with <code>"context overflow"</code> / <code>"context_overflow"</code> in failure reason.</td></tr>
+            <tr><td><code>remote_llm_timeout</code></td><td><code>AgentStatus.ERROR</code> with <code>"timeout"</code>, <code>"timed out"</code>, or <code>"unavailable"</code> in reason.</td></tr>
+            <tr><td><code>parse_error</code></td><td><code>AgentStatus.ERROR</code> from repeated malformed tool outputs (or fallback error status).</td></tr>
+            <tr><td><code>wrong_edit</code></td><td><code>verification.patch_applied == False</code> (diff failed to apply cleanly to base commit).</td></tr>
+            <tr><td><code>test_failure</code></td><td>Agent patch applied cleanly, but ground-truth pytest exited non-zero or timed out (or <code>test_patch</code> failed to apply).</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="loader">5. Task Loader &amp; Standard ID Mapping (<code>src/eval/loader.py</code>)</h2>
+      <ul>
+        <li><code>load_tasks(jsonl_path, *, repo_filter=None, instance_ids=None, limit=None)</code> — streams JSONL rows, validates required fields (<code>instance_id</code>, <code>repo</code>, <code>base_commit</code>, <code>problem_statement</code>) via <code>EvalTask.from_dict()</code>, skips blank lines, and reports line numbers on malformed JSON.</li>
+        <li><code>build_task_id_mapping(instance_ids, prefix="task_")</code> / <code>save_task_id_mapping(...)</code> — maps canonical instance IDs to stable <code>task_1</code>&hellip;<code>task_N</code> keys (persisted at <code>eval-data/task_id_map.json</code> and consumed by <code>TaskCatalogService</code>). Rejects empty or duplicate IDs.</li>
+      </ul>
+
+      <h2 id="reporter">6. Outputs: JSONL, <code>summary.json</code> &amp; <code>report.html</code></h2>
+      <ul>
+        <li><code>trajectories/&lt;safe_id&gt;.jsonl</code>: Contains <code>task_meta</code> header, one <code>step</code> line per <code>StepRecord</code>, and a trailing <code>outcome</code> line with <code>result</code>, full <code>generated_patch</code>, and verification metadata (last 4000 chars of output).</li>
+        <li><code>summary.json</code>: Run-level metrics (<code>run_id</code>, <code>total_tasks</code>, <code>passed_tasks</code>, <code>pass_rate</code>, <code>avg_steps_all</code>, <code>avg_steps_passed</code>, <code>avg_steps_failed</code>, <code>p95_steps</code>, <code>total_prompt_tokens</code>, <code>total_completion_tokens</code>, <code>avg_ttft_ms</code>, <code>avg_wall_time_s</code>, <code>failure_breakdown</code>) and per-task rows (excluding huge patch blobs).</li>
+        <li><code>report.html</code>: Self-contained dark-theme HTML dashboard with KPI cards, failure taxonomy table, and per-task results table.</li>
+      </ul>
+
+      <h2 id="contracts">7. Module &amp; Protocol Contracts</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>File</th><th>Symbols</th><th>Responsibility</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>src/eval/models.py</code></td><td><code>FailureCategory</code>, <code>EvalTask</code>, <code>VerificationResult</code>, <code>TaskResult</code>, <code>EvalSummary</code></td><td>Typed manifest rows, verification payloads, and aggregate benchmark metrics.</td></tr>
+            <tr><td><code>src/eval/loader.py</code></td><td><code>load_tasks</code>, <code>build_task_id_mapping</code>, <code>save_task_id_mapping</code></td><td>JSONL streaming loader with filtering and <code>task_N</code> ID mapping.</td></tr>
+            <tr><td><code>src/eval/sandbox.py</code></td><td><code>TaskWorkspaceManager</code>, <code>_extract_test_files</code>, <code>_extract_missing_modules</code></td><td>Local &amp; Docker workspace isolation, diff capture, patch verification, and dep auto-sync.</td></tr>
+            <tr><td><code>src/eval/docker_sandbox.py</code></td><td><code>DockerConfig</code>, <code>DockerSandboxManager</code></td><td>Docker daemon/image lifecycle, container ops, wheel setup, and env snapshot builder. See <a href="docker-sandbox.html">Docker Sandbox</a>.</td></tr>
+            <tr><td><code>src/eval/runner.py</code></td><td><code>AgentFactory</code>, <code>DefaultAgentFactory</code>, <code>EvalConfig</code>, <code>EvalRunner</code>, <code>classify_failure</code></td><td>DIP runner orchestrating Phase A/B and summary aggregation.</td></tr>
+            <tr><td><code>src/eval/reporter.py</code></td><td><code>EvalReporter</code></td><td>Writes JSONL trajectories, <code>summary.json</code>, and <code>report.html</code>.</td></tr>
+            <tr><td><code>src/eval/cli.py</code></td><td><code>main</code>, <code>_build_parser</code></td><td>CLI entrypoint for evaluation sweeps.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="cli">8. Evaluation CLI Reference (<code>python -m src.eval</code>)</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Flag</th><th>Default</th><th>Description</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>--tasks</code></td><td><code>eval-data/dataset/tasks.jsonl</code></td><td>Path to JSONL task manifest.</td></tr>
+            <tr><td><code>--snapshots</code></td><td><code>eval-data/dataset/snapshots</code></td><td>Directory containing <code>.tgz</code> archives or repo snapshot dirs.</td></tr>
+            <tr><td><code>--output-dir</code></td><td><code>results/latest</code></td><td>Directory for <code>trajectories/</code>, <code>summary.json</code>, and <code>report.html</code>.</td></tr>
+            <tr><td><code>--repo</code></td><td><code>None</code></td><td>Filter tasks by exact repository slug (e.g. <code>fastapi/fastapi</code>).</td></tr>
+            <tr><td><code>--limit</code></td><td><code>None</code></td><td>Maximum number of tasks to run.</td></tr>
+            <tr><td><code>--max-steps</code></td><td><code>30</code></td><td>Maximum ReAct steps per task.</td></tr>
+            <tr><td><code>--tunnel</code></td><td><code>False</code></td><td>Open SSH port-forward from <code>.env</code> with health check.</td></tr>
+            <tr><td><code>--no-verify</code></td><td><code>False</code></td><td>Skip ground-truth pytest verification phase.</td></tr>
+            <tr><td><code>--no-docker</code></td><td><code>False</code></td><td>Execute directly in host temp directories instead of Docker containers.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <pre><code>.\.venv\Scripts\python.exe -m src.eval `
+  --tasks eval-data/dataset/tasks.jsonl `
+  --snapshots eval-data/dataset/snapshots `
+  --output-dir results/baseline `
+  --max-steps 30 `
+  --limit 10 `
+  --tunnel</code></pre>
+
+      <h2 id="diagrams">9. Interactive Diagrams</h2>
+      <div class="callout warn">
+        <strong>Note on diagram scope:</strong> Diagrams illustrate the core two-phase evaluation pipeline. Docker
+        sandbox execution, <code>.tgz</code> snapshot resolution, exec&rarr;verify dependency auto-sync, and missing-module
+        retry loops are documented in Sections 1–3 above.
+      </div>
       <div class="diagram-panel">
         <div class="diagram-header">
           <strong>Isolated Task Execution, Patch Verification &amp; Reporting Sequence</strong>
@@ -45,8 +233,6 @@
         </div>
         <iframe class="diagram-frame" src="diagrams/eval-sequence.html" title="Evaluation Harness High-Level Sequence Diagram" loading="lazy"></iframe>
       </div>
-
-      <h2>Low-Level Design (LLD) Diagram</h2>
       <div class="diagram-panel">
         <div class="diagram-header">
           <strong><code>src/eval/</code> Benchmark Pipeline &amp; Telemetry LLD</strong>
@@ -54,58 +240,6 @@
         </div>
         <iframe class="diagram-frame" src="diagrams/eval-lld.html" title="Evaluation Harness LLD Diagram" loading="lazy"></iframe>
       </div>
-
-      <h2>LLD Class &amp; Module Contracts</h2>
-      <table>
-        <thead>
-          <tr><th>File &amp; Symbol</th><th>Responsibility</th><th>Key Methods &amp; Invariants</th></tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td><code>src/eval/models.py</code><br><code>FailureCategory</code> / <code>EvalTask</code> / <code>TaskResult</code> / <code>EvalSummary</code></td>
-            <td>Typed task specs, verification results, failure enums, and aggregate summary models.</td>
-            <td><code>EvalTask.from_dict()</code> enforces <code>instance_id</code>, <code>repo</code>, <code>base_commit</code>, and <code>problem_statement</code>.</td>
-          </tr>
-          <tr>
-            <td><code>src/eval/loader.py</code><br><code>load_tasks</code> / <code>build_task_id_mapping</code> / <code>save_task_id_mapping</code></td>
-            <td>JSONL manifest loader with repo/ID/limit filters and standard <code>task_N</code> ID mapper.</td>
-            <td><code>eval-data/task_id_map.json</code> maps <code>task_1</code>&hellip;<code>task_129</code> to canonical <code>instance_id</code>s.</td>
-          </tr>
-          <tr>
-            <td><code>src/eval/sandbox.py</code><br><code>TaskWorkspaceManager</code></td>
-            <td>Isolated git workspace checkout, diff capture, ground-truth verification, and cleanup.</td>
-            <td><code>open_task_workspace(task)</code> checks out <code>base_commit</code> in a clean temp dir; <code>capture_git_diff()</code> runs <code>git add -N .</code> + <code>git diff --binary</code>; <code>verify_patch()</code> applies agent patch + <code>test_patch</code> in a second clean copy and runs <code>pytest</code>; cleans up read-only <code>.git</code> files safely.</td>
-          </tr>
-          <tr>
-            <td><code>src/eval/reporter.py</code><br><code>EvalReporter</code></td>
-            <td>Writes per-task trajectories, aggregate JSON metrics, and standalone HTML dashboard.</td>
-            <td><code>write_task_trajectory()</code> writes <code>trajectories/&lt;safe_id&gt;.jsonl</code>; <code>write_summary()</code> writes <code>summary.json</code> and <code>report.html</code>.</td>
-          </tr>
-          <tr>
-            <td><code>src/eval/runner.py</code><br><code>EvalRunner</code> / <code>AgentFactory</code> / <code>classify_failure</code></td>
-            <td>Coordinates two-phase evaluation and computes Pass@1, p95 steps, TTFT, and taxonomy.</td>
-            <td>Exposes only <code>task.problem_statement</code> to the agent (never <code>patch</code>, <code>test_patch</code>, or <code>hints_text</code>).</td>
-          </tr>
-          <tr>
-            <td><code>src/eval/cli.py</code><br><code>python -m src.eval</code></td>
-            <td>CLI runner for local or remote-tunneled benchmark evaluation runs.</td>
-            <td>Supports <code>--tasks</code>, <code>--snapshots</code>, <code>--output-dir</code>, <code>--repo</code>, <code>--limit</code>, <code>--max-steps</code>, <code>--tunnel</code>, and <code>--no-verify</code>.</td>
-          </tr>
-        </tbody>
-      </table>
-
-      <h2>Failure Taxonomy</h2>
-      <ul>
-        <li><code>none</code>: Passed ground-truth verification tests.</li>
-        <li><code>parse_error</code>: Aborted due to consecutive malformed action outputs.</li>
-        <li><code>context_overflow</code>: Exhausted context even after compaction recovery.</li>
-        <li><code>loop_stall</code>: Halted by <code>LoopDetector</code> repeat or oscillation guard.</li>
-        <li><code>wrong_edit</code>: Generated patch failed to apply cleanly to <code>base_commit</code>.</li>
-        <li><code>test_failure</code>: Patch applied cleanly, but ground-truth verification <code>pytest</code> failed.</li>
-        <li><code>remote_llm_timeout</code>: Remote inference endpoint timed out or became unavailable.</li>
-        <li><code>max_steps</code>: Exhausted step budget before emitting a final answer.</li>
-        <li><code>setup_error</code>: Snapshot checkout or workspace setup error.</li>
-      </ul>
     </main>
   </div>
 </body>
