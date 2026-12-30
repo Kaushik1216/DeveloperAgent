@@ -3,7 +3,7 @@ import { apiClient } from "../api/client";
 import { CopyButton } from "../components/CopyButton";
 import { PatchDiffViewer } from "../components/PatchDiffViewer";
 import { StatusBadge } from "../components/StatusBadge";
-import type { JobManifest } from "../types/api";
+import type { JobManifest, RemoteJobSummary } from "../types/api";
 
 interface JobsViewProps {
   jobs: JobManifest[];
@@ -18,6 +18,19 @@ interface JobsViewProps {
 }
 
 type StatusFilter = "ALL" | "ACTIVE" | "COMPLETED" | "FAILED" | "CANCELLED";
+type TargetFilter = "ALL" | "LOCAL" | "REMOTE";
+
+function shortCommit(sha?: string): string {
+  return sha ? sha.slice(0, 7) : "";
+}
+
+function syncBadgeColor(status?: string): string {
+  if (status === "synced") return "var(--emerald)";
+  if (status === "syncing") return "var(--accent)";
+  if (status === "stale") return "var(--amber)";
+  if (status === "error") return "var(--rose)";
+  return "var(--text-muted)";
+}
 
 function formatTokenCap(val: number | null | undefined, envFallback?: number): string {
   const n = val ?? envFallback;
@@ -72,16 +85,31 @@ export const JobsView: React.FC<JobsViewProps> = ({
 }) => {
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("ALL");
+  const [targetFilter, setTargetFilter] = useState<TargetFilter>("ALL");
   const [stoppingJobId, setStoppingJobId] = useState<string | null>(null);
   const [rerunningJobId, setRerunningJobId] = useState<string | null>(null);
   const [deletingJobId, setDeletingJobId] = useState<string | null>(null);
+  const [syncingJobId, setSyncingJobId] = useState<string | null>(null);
+  const [syncingAll, setSyncingAll] = useState(false);
+  const [scanningRemote, setScanningRemote] = useState(false);
+  const [remoteScanResult, setRemoteScanResult] = useState<{
+    open: boolean;
+    ok: boolean;
+    host: string;
+    error: string | null;
+    items: RemoteJobSummary[];
+  } | null>(null);
   const [confirmDeleteJob, setConfirmDeleteJob] = useState<JobManifest | null>(null);
   const [expandedTaskOutputs, setExpandedTaskOutputs] = useState<Record<string, boolean>>({});
   const [actionError, setActionError] = useState<string | null>(null);
+  const [actionNotice, setActionNotice] = useState<string | null>(null);
 
   const filteredJobs = useMemo(() => {
     const q = search.trim().toLowerCase();
     return jobs.filter((job) => {
+      const isRemote = job.execution_target === "remote";
+      if (targetFilter === "LOCAL" && isRemote) return false;
+      if (targetFilter === "REMOTE" && !isRemote) return false;
       if (statusFilter === "ACTIVE" && job.status !== "RUNNING" && job.status !== "QUEUED") {
         return false;
       }
@@ -98,13 +126,94 @@ export const JobsView: React.FC<JobsViewProps> = ({
       const haystack = [
         job.job_id,
         job.name,
+        job.agent_commit || "",
+        job.model_name || "",
+        job.execution_target || "local",
         ...job.tasks.flatMap((t) => [t.task_key, t.instance_id, t.repo]),
       ]
         .join(" ")
         .toLowerCase();
       return haystack.includes(q);
     });
-  }, [jobs, search, statusFilter]);
+  }, [jobs, search, statusFilter, targetFilter]);
+
+  const handleSyncJob = async (jobId: string) => {
+    setSyncingJobId(jobId);
+    setActionError(null);
+    setActionNotice(null);
+    try {
+      const res = await apiClient.syncJobTraces(jobId);
+      if (res.job) {
+        onJobUpdated(res.job);
+      }
+      if (res.ok) {
+        setActionNotice(res.message || `Synced traces for ${jobId}.`);
+        onRefresh();
+      } else {
+        setActionError(res.error || `Failed to sync traces for ${jobId}.`);
+      }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSyncingJobId(null);
+    }
+  };
+
+  const handleToggleAutoSync = async (job: JobManifest) => {
+    setActionError(null);
+    try {
+      const updated = await apiClient.setJobAutoSync(job.job_id, !job.auto_sync_traces);
+      onJobUpdated(updated);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleScanRemote = async () => {
+    setScanningRemote(true);
+    setActionError(null);
+    try {
+      const res = await apiClient.listRemoteJobs();
+      setRemoteScanResult({
+        open: true,
+        ok: res.ok,
+        host: res.remote_host,
+        error: res.error,
+        items: res.items,
+      });
+    } catch (err) {
+      setRemoteScanResult({
+        open: true,
+        ok: false,
+        host: "",
+        error: err instanceof Error ? err.message : String(err),
+        items: [],
+      });
+    } finally {
+      setScanningRemote(false);
+    }
+  };
+
+  const handleSyncAllRemote = async () => {
+    setSyncingAll(true);
+    setActionError(null);
+    setActionNotice(null);
+    try {
+      const res = await apiClient.syncAllRemoteJobs();
+      onRefresh();
+      if (res.ok) {
+        setActionNotice(`Synced ${res.synced} remote job(s) into local jobs/.`);
+      } else {
+        setActionError(
+          res.error || `Synced ${res.synced}, failed ${res.failed} remote job(s).`
+        );
+      }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSyncingAll(false);
+    }
+  };
 
   const handleStopJob = async (jobId: string) => {
     setStoppingJobId(jobId);
@@ -219,17 +328,70 @@ export const JobsView: React.FC<JobsViewProps> = ({
             <div className="row-gap">
               <h1 className="page-title" style={{ margin: 0 }}>{detailJob.name}</h1>
               <StatusBadge status={detailJob.status} />
+              <span
+                className="badge"
+                style={{
+                  border: "1px solid var(--glass-border)",
+                  color: detailJob.execution_target === "remote" ? "var(--accent)" : "var(--emerald)",
+                }}
+              >
+                {detailJob.execution_target === "remote" ? "REMOTE" : "LOCAL"}
+              </span>
+              {detailJob.execution_backend && (
+                <span className="nav-pill mono">backend: {detailJob.execution_backend}</span>
+              )}
+              {detailJob.agent_commit && (
+                <span className="nav-pill mono" title={`agent commit: ${detailJob.agent_commit}`}>
+                  commit: {shortCommit(detailJob.agent_commit)}
+                  {detailJob.agent_dirty ? "*" : ""}
+                </span>
+              )}
+              {detailJob.model_name && (
+                <span className="nav-pill mono">{detailJob.model_name}</span>
+              )}
+              {detailJob.execution_target === "remote" && detailJob.sync_status && (
+                <span
+                  className="nav-pill mono"
+                  style={{ color: syncBadgeColor(detailJob.sync_status) }}
+                >
+                  sync: {detailJob.sync_status}
+                </span>
+              )}
             </div>
             <p className="page-subtitle" style={{ marginTop: "0.3rem" }}>
               mode={detailJob.mode} &middot; max_steps={detailJob.max_steps} &middot; max_ctx=
               {formatTokenCap(detailJob.max_context_tokens)} &middot; max_out=
               {formatTokenCap(detailJob.max_output_tokens)} &middot; verify_tests=
               {detailJob.verify_tests ? "on" : "off"}
+              {detailJob.requested_git_ref ? ` · ref=${detailJob.requested_git_ref}` : ""}
+              {detailJob.remote_host ? ` · host=${detailJob.remote_host}` : ""}
+              {detailJob.last_synced_at
+                ? ` · synced=${new Date(detailJob.last_synced_at).toLocaleTimeString()}`
+                : ""}
               {duration ? ` · duration=${duration}` : ""} &middot;{" "}
               {new Date(detailJob.created_at).toLocaleString()}
             </p>
           </div>
-          <div className="row-gap">
+          <div className="row-gap" style={{ flexWrap: "wrap" }}>
+            {detailJob.execution_target === "remote" && (
+              <>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={syncingJobId === detailJob.job_id}
+                  onClick={() => void handleSyncJob(detailJob.job_id)}
+                >
+                  {syncingJobId === detailJob.job_id ? "Syncing…" : "Fetch / Sync Traces"}
+                </button>
+                <button
+                  type="button"
+                  className={`pill-btn ${detailJob.auto_sync_traces ? "active" : ""}`}
+                  onClick={() => void handleToggleAutoSync(detailJob)}
+                >
+                  Auto-sync: {detailJob.auto_sync_traces ? "ON" : "OFF"}
+                </button>
+              </>
+            )}
             <button type="button" className="btn" onClick={onRefresh}>
               Refresh
             </button>
@@ -279,6 +441,30 @@ export const JobsView: React.FC<JobsViewProps> = ({
         {actionError && (
           <div className="alert-banner" style={{ borderColor: "rgba(251,113,133,0.45)", color: "#fda4af" }}>
             {actionError}
+          </div>
+        )}
+        {actionNotice && (
+          <div className="alert-banner" style={{ borderColor: "rgba(52,211,153,0.45)", color: "#6ee7b7" }}>
+            {actionNotice}
+          </div>
+        )}
+        {detailJob.execution_target === "remote" && detailJob.sync_error && (
+          <div
+            className="alert-banner row-between"
+            style={{ borderColor: "rgba(251,191,36,0.45)", color: "#fde68a" }}
+          >
+            <span>
+              <strong>Remote Sync Warning:</strong> {detailJob.sync_error}{" "}
+              (previously fetched local traces remain available below).
+            </span>
+            <button
+              type="button"
+              className="pill-btn"
+              disabled={syncingJobId === detailJob.job_id}
+              onClick={() => void handleSyncJob(detailJob.job_id)}
+            >
+              Retry Sync
+            </button>
           </div>
         )}
 
@@ -469,9 +655,27 @@ export const JobsView: React.FC<JobsViewProps> = ({
             <code>step_XXXX.json</code> traces.
           </p>
         </div>
-        <button type="button" className="btn" onClick={onRefresh}>
-          Refresh Jobs
-        </button>
+        <div className="row-gap">
+          <button
+            type="button"
+            className="btn"
+            disabled={scanningRemote}
+            onClick={() => void handleScanRemote()}
+          >
+            {scanningRemote ? "Scanning Remote…" : "Scan Remote Jobs"}
+          </button>
+          <button
+            type="button"
+            className="btn"
+            disabled={syncingAll}
+            onClick={() => void handleSyncAllRemote()}
+          >
+            {syncingAll ? "Syncing All…" : "Sync All Remote"}
+          </button>
+          <button type="button" className="btn" onClick={onRefresh}>
+            Refresh Jobs
+          </button>
+        </div>
       </div>
 
       {actionError && (
@@ -479,19 +683,108 @@ export const JobsView: React.FC<JobsViewProps> = ({
           {actionError}
         </div>
       )}
+      {actionNotice && (
+        <div className="alert-banner" style={{ borderColor: "rgba(52,211,153,0.45)", color: "#6ee7b7" }}>
+          {actionNotice}
+        </div>
+      )}
+
+      {remoteScanResult?.open && (
+        <div className="glass-card" style={{ marginBottom: "1rem" }}>
+          <div className="row-between" style={{ marginBottom: "0.55rem" }}>
+            <strong>
+              Remote Server Jobs{" "}
+              {remoteScanResult.host ? (
+                <span className="mono" style={{ color: "var(--accent)", fontWeight: 500 }}>
+                  ({remoteScanResult.host})
+                </span>
+              ) : null}
+            </strong>
+            <button
+              type="button"
+              className="pill-btn"
+              onClick={() => setRemoteScanResult(null)}
+            >
+              Close
+            </button>
+          </div>
+          {!remoteScanResult.ok ? (
+            <div style={{ fontSize: "0.82rem", color: "var(--rose)" }}>
+              Could not list remote jobs: {remoteScanResult.error}
+            </div>
+          ) : remoteScanResult.items.length === 0 ? (
+            <div style={{ fontSize: "0.82rem", color: "var(--text-muted)" }}>
+              No jobs found on the remote server yet.
+            </div>
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", gap: "0.45rem" }}>
+              {remoteScanResult.items.map((rj) => (
+                <div key={rj.job_id} className="glass-subcard row-between">
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div className="row-gap" style={{ flexWrap: "wrap" }}>
+                      <strong className="mono">{rj.name}</strong>
+                      <StatusBadge status={rj.status} />
+                      <span className="nav-pill mono">{rj.remote_steps_count} remote steps</span>
+                      {rj.exists_locally ? (
+                        <span className="nav-pill mono" style={{ color: "var(--emerald)" }}>
+                          local: {rj.local_steps_count} steps
+                        </span>
+                      ) : (
+                        <span className="nav-pill mono" style={{ color: "var(--amber)" }}>
+                          not fetched yet
+                        </span>
+                      )}
+                      {rj.agent_commit && (
+                        <span className="nav-pill mono">commit: {shortCommit(rj.agent_commit)}</span>
+                      )}
+                      {rj.model_name && <span className="nav-pill mono">{rj.model_name}</span>}
+                    </div>
+                    <div className="mono" style={{ fontSize: "0.73rem", color: "var(--text-muted)", marginTop: "0.2rem" }}>
+                      {rj.remote_job_dir}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={syncingJobId === rj.job_id}
+                    onClick={() => void handleSyncJob(rj.job_id)}
+                  >
+                    {syncingJobId === rj.job_id
+                      ? "Fetching…"
+                      : rj.exists_locally
+                        ? "Sync Traces"
+                        : "Import & Fetch"}
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {jobs.length > 0 && (
         <div className="glass-card" style={{ marginBottom: "1rem" }}>
-          <div className="row-between">
+          <div className="row-between" style={{ flexWrap: "wrap", gap: "0.55rem" }}>
             <div style={{ flex: "1 1 260px" }}>
               <input
                 className="input-glass"
-                placeholder="Search jobs by name, job_id, task, or repo..."
+                placeholder="Search jobs by name, job_id, commit, model, task, or repo..."
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
               />
             </div>
-            <div className="row-gap">
+            <div className="row-gap" style={{ flexWrap: "wrap" }}>
+              {(["ALL", "LOCAL", "REMOTE"] as TargetFilter[]).map((tf) => (
+                <button
+                  key={tf}
+                  type="button"
+                  className={`pill-btn ${targetFilter === tf ? "active" : ""}`}
+                  onClick={() => setTargetFilter(tf)}
+                >
+                  {tf}
+                </button>
+              ))}
+              <span style={{ color: "var(--glass-border)" }}>|</span>
               {(["ALL", "ACTIVE", "COMPLETED", "FAILED", "CANCELLED"] as StatusFilter[]).map((st) => (
                 <button
                   key={st}
@@ -530,6 +823,35 @@ export const JobsView: React.FC<JobsViewProps> = ({
                   <div className="row-gap" style={{ flexWrap: "wrap" }}>
                     <strong style={{ fontSize: "1.04rem" }}>{job.name}</strong>
                     <StatusBadge status={job.status} />
+                    <span
+                      className="badge"
+                      style={{
+                        border: "1px solid var(--glass-border)",
+                        color: job.execution_target === "remote" ? "var(--accent)" : "var(--emerald)",
+                      }}
+                    >
+                      {job.execution_target === "remote" ? "REMOTE" : "LOCAL"}
+                    </span>
+                    {job.execution_backend === "venv" && (
+                      <span className="nav-pill mono">venv</span>
+                    )}
+                    {job.agent_commit && (
+                      <span className="nav-pill mono" title={`agent commit: ${job.agent_commit}`}>
+                        commit: {shortCommit(job.agent_commit)}
+                        {job.agent_dirty ? "*" : ""}
+                      </span>
+                    )}
+                    {job.model_name && (
+                      <span className="nav-pill mono">{job.model_name}</span>
+                    )}
+                    {job.execution_target === "remote" && job.sync_status && (
+                      <span
+                        className="nav-pill mono"
+                        style={{ color: syncBadgeColor(job.sync_status) }}
+                      >
+                        sync: {job.sync_status}
+                      </span>
+                    )}
                     <span className="nav-pill">{job.tasks.length} task(s)</span>
                     {stats.completed > 0 && (
                       <span className="nav-pill" style={{ color: "var(--emerald)" }}>
@@ -552,6 +874,11 @@ export const JobsView: React.FC<JobsViewProps> = ({
                       <span className="nav-pill">{stats.totalTokens.toLocaleString()} tok</span>
                     )}
                   </div>
+                  {job.execution_target === "remote" && job.sync_error && (
+                    <div style={{ fontSize: "0.76rem", color: "var(--amber)", marginTop: "0.28rem" }}>
+                      Sync warning: {job.sync_error}
+                    </div>
+                  )}
                   <div className="mono" style={{ fontSize: "0.76rem", color: "var(--text-muted)", marginTop: "0.3rem" }}>
                     jobs/{job.job_id}/ &middot; mode={job.mode} &middot; max_steps={job.max_steps} &middot; max_ctx=
                     {formatTokenCap(job.max_context_tokens)} &middot; max_out=
@@ -560,7 +887,18 @@ export const JobsView: React.FC<JobsViewProps> = ({
                   </div>
                 </div>
 
-                <div className="row-gap">
+                <div className="row-gap" style={{ flexWrap: "wrap" }}>
+                  {job.execution_target === "remote" && (
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={syncingJobId === job.job_id}
+                      title="Fetch latest traces from remote server into local jobs/"
+                      onClick={() => void handleSyncJob(job.job_id)}
+                    >
+                      {syncingJobId === job.job_id ? "Syncing…" : "Sync Traces"}
+                    </button>
+                  )}
                   {(job.status === "RUNNING" || job.status === "QUEUED") && (
                     <button
                       type="button"

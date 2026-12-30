@@ -6,6 +6,7 @@ import type {
   JobManifest,
   LLMConfigDTO,
   LLMStatusResponse,
+  RemoteModelPreset,
   TaskSelectionItem,
   WorkspaceValidationResponse,
 } from "../types/api";
@@ -69,6 +70,18 @@ export const TaskLauncherView: React.FC<TaskLauncherViewProps> = ({
   const [shellTimeoutS, setShellTimeoutS] = useState<number>(30);
   const [extraInstructions, setExtraInstructions] = useState<string>("");
   const [envConfig, setEnvConfig] = useState<LLMConfigDTO | null>(null);
+  const [modelPresets, setModelPresets] = useState<RemoteModelPreset[]>([]);
+  const [selectedModelName, setSelectedModelName] = useState<string>("");
+  const [executionTarget, setExecutionTarget] = useState<"local" | "remote">("local");
+  const [executionBackend, setExecutionBackend] = useState<"docker" | "venv">("docker");
+  const [gitRefMode, setGitRefMode] = useState<"main" | "custom">("main");
+  const [customGitRef, setCustomGitRef] = useState<string>("");
+  const [autoSyncTraces, setAutoSyncTraces] = useState<boolean>(true);
+  const [dockerSetupState, setDockerSetupState] = useState<{
+    running: boolean;
+    ok?: boolean;
+    message?: string;
+  }>({ running: false });
   const [useTunnel, setUseTunnel] = useState(false);
   const [verifyTests, setVerifyTests] = useState(true);
   const [launching, setLaunching] = useState(false);
@@ -77,9 +90,18 @@ export const TaskLauncherView: React.FC<TaskLauncherViewProps> = ({
   useEffect(() => {
     apiClient
       .getLLMConfig()
-      .then(setEnvConfig)
+      .then((cfg) => {
+        setEnvConfig(cfg);
+        setSelectedModelName((prev) => prev || cfg.llm_model || "");
+      })
       .catch(() => {
         /* ignore if backend unavailable */
+      });
+    apiClient
+      .getRemoteModelPresets()
+      .then(setModelPresets)
+      .catch(() => {
+        /* ignore */
       });
   }, []);
 
@@ -176,6 +198,13 @@ export const TaskLauncherView: React.FC<TaskLauncherViewProps> = ({
         ? Number(temperatureOverride)
         : null;
 
+    const resolvedGitRef =
+      executionTarget === "remote"
+        ? gitRefMode === "custom" && customGitRef.trim()
+          ? customGitRef.trim()
+          : "main"
+        : "main";
+
     setLaunching(true);
     setError(null);
     try {
@@ -193,8 +222,13 @@ export const TaskLauncherView: React.FC<TaskLauncherViewProps> = ({
           thinkingOverride === "default" ? null : thinkingOverride === "true",
         shell_timeout_s: shellTimeoutS,
         extra_system_instructions: extraInstructions.trim(),
-        use_tunnel: llmMode === "openai_compatible" ? false : useTunnel,
+        use_tunnel: executionTarget === "remote" || llmMode === "openai_compatible" ? false : useTunnel,
         verify_tests: verifyTests,
+        execution_target: executionTarget,
+        execution_backend: executionBackend,
+        git_ref: resolvedGitRef,
+        model_name: selectedModelName.trim(),
+        auto_sync_traces: executionTarget === "remote" ? autoSyncTraces : false,
       });
       setSelectedKeys([]);
       setCustomTasks([]);
@@ -203,6 +237,23 @@ export const TaskLauncherView: React.FC<TaskLauncherViewProps> = ({
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setLaunching(false);
+    }
+  };
+
+  const handleSetupRemoteEnv = async () => {
+    setDockerSetupState({ running: true });
+    try {
+      const res =
+        executionBackend === "venv"
+          ? await apiClient.setupRemoteVenv(false)
+          : await apiClient.setupRemoteDocker(false);
+      setDockerSetupState({ running: false, ok: res.ok, message: res.message });
+    } catch (err) {
+      setDockerSetupState({
+        running: false,
+        ok: false,
+        message: err instanceof Error ? err.message : String(err),
+      });
     }
   };
 
@@ -482,6 +533,158 @@ export const TaskLauncherView: React.FC<TaskLauncherViewProps> = ({
             <strong style={{ display: "block", marginBottom: "0.75rem" }}>Job Execution Settings</strong>
             <div style={{ display: "flex", flexDirection: "column", gap: "0.75rem" }}>
               <div>
+                <label className="field-label">Execution Target</label>
+                <div className="row-gap" style={{ flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className={`pill-btn ${executionTarget === "local" ? "active" : ""}`}
+                    onClick={() => {
+                      setExecutionTarget("local");
+                      setExecutionBackend("docker");
+                    }}
+                  >
+                    Local (This Computer)
+                  </button>
+                  <button
+                    type="button"
+                    className={`pill-btn ${executionTarget === "remote" ? "active" : ""}`}
+                    onClick={() => {
+                      setExecutionTarget("remote");
+                      setExecutionBackend("venv");
+                    }}
+                  >
+                    Remote Server (SSH)
+                  </button>
+                </div>
+              </div>
+
+              {modelPresets.length > 0 && (
+                <div>
+                  <label className="field-label">
+                    Model{" "}
+                    <span className="mono" style={{ color: "var(--accent)", fontWeight: 500 }}>
+                      ({selectedModelName || envConfig?.llm_model || "env default"})
+                    </span>
+                  </label>
+                  <div className="row-gap" style={{ flexWrap: "wrap" }}>
+                    {modelPresets.map((preset) => (
+                      <button
+                        key={preset.model_id}
+                        type="button"
+                        className={`pill-btn ${selectedModelName === preset.model_id ? "active" : ""}`}
+                        onClick={() => {
+                          setSelectedModelName(preset.model_id);
+                          setMaxContextTokens((prev) => prev ?? preset.default_max_model_len);
+                        }}
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {executionTarget === "remote" && (
+                <div className="glass-subcard" style={{ display: "flex", flexDirection: "column", gap: "0.6rem" }}>
+                  <div className="row-between" style={{ flexWrap: "wrap", gap: "0.5rem" }}>
+                    <span className="field-label" style={{ marginBottom: 0 }}>
+                      Remote Backend &amp; Git Sync
+                    </span>
+                    <button
+                      type="button"
+                      className="pill-btn"
+                      disabled={dockerSetupState.running}
+                      onClick={() => void handleSetupRemoteEnv()}
+                    >
+                      {dockerSetupState.running
+                        ? "Checking Remote Env…"
+                        : executionBackend === "venv"
+                          ? "Setup / Check Shared Env"
+                          : "Setup / Check Remote Docker"}
+                    </button>
+                  </div>
+                  <div className="row-gap" style={{ flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className={`pill-btn ${executionBackend === "venv" ? "active" : ""}`}
+                      onClick={() => {
+                        setExecutionBackend("venv");
+                        setDockerSetupState({ running: false });
+                      }}
+                    >
+                      Shared Python Env (no Docker)
+                    </button>
+                    <button
+                      type="button"
+                      className={`pill-btn ${executionBackend === "docker" ? "active" : ""}`}
+                      onClick={() => {
+                        setExecutionBackend("docker");
+                        setDockerSetupState({ running: false });
+                      }}
+                    >
+                      Docker Sandbox
+                    </button>
+                  </div>
+                  {dockerSetupState.message && (
+                    <div
+                      style={{
+                        fontSize: "0.75rem",
+                        color: dockerSetupState.ok ? "var(--emerald)" : "var(--rose)",
+                        wordBreak: "break-word",
+                      }}
+                    >
+                      {dockerSetupState.ok ? "✓" : "✗"} {dockerSetupState.message}
+                    </div>
+                  )}
+                  <div className="row-gap" style={{ flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className={`pill-btn ${gitRefMode === "main" ? "active" : ""}`}
+                      onClick={() => setGitRefMode("main")}
+                    >
+                      Latest origin/main (default)
+                    </button>
+                    <button
+                      type="button"
+                      className={`pill-btn ${gitRefMode === "custom" ? "active" : ""}`}
+                      onClick={() => setGitRefMode("custom")}
+                    >
+                      Specific Commit / Branch
+                    </button>
+                  </div>
+                  {gitRefMode === "custom" && (
+                    <input
+                      className="input-glass mono"
+                      placeholder="e.g. 3be1f7d or full SHA or branch name"
+                      value={customGitRef}
+                      onChange={(e) => setCustomGitRef(e.target.value)}
+                    />
+                  )}
+                  <label className="row-gap" style={{ fontSize: "0.8rem", cursor: "pointer" }}>
+                    <input
+                      type="checkbox"
+                      checked={autoSyncTraces}
+                      onChange={(e) => setAutoSyncTraces(e.target.checked)}
+                    />
+                    <span>Auto-fetch traces into local portal while remote job is running</span>
+                  </label>
+                  <div style={{ fontSize: "0.73rem", color: "var(--text-muted)" }}>
+                    Remote target:{" "}
+                    <code className="mono">
+                      {envConfig?.remote_ssh_user && envConfig?.remote_ssh_host
+                        ? `${envConfig.remote_ssh_user}@${envConfig.remote_ssh_host}`
+                        : "(set REMOTE_SSH_USER / REMOTE_SSH_HOST in .env)"}
+                    </code>{" "}
+                    &middot;{" "}
+                    {executionBackend === "venv"
+                      ? "reuses one shared Python env across tasks and cross-verifies via git diff in a clean temp copy."
+                      : "runs each task and verification in isolated Docker containers."}{" "}
+                    Stores exact <code>agent_commit</code> in <code>job.json</code>.
+                  </div>
+                </div>
+              )}
+
+              <div>
                 <label className="field-label">Job Name</label>
                 <input
                   className="input-glass"
@@ -739,7 +942,11 @@ export const TaskLauncherView: React.FC<TaskLauncherViewProps> = ({
                 )}
               </div>
 
-              {llmMode === "openai_compatible" ? (
+              {executionTarget === "remote" ? (
+                <div style={{ fontSize: "0.82rem", color: "var(--text-muted)" }}>
+                  Remote execution connects directly to the remote vLLM server — no local SSH tunnel needed during execution.
+                </div>
+              ) : llmMode === "openai_compatible" ? (
                 <div style={{ fontSize: "0.82rem", color: "var(--text-muted)" }}>
                   OpenAI-compatible API mode active — jobs connect directly to <code>LLM_BASE_URL</code> without an SSH tunnel.
                 </div>
@@ -770,8 +977,12 @@ export const TaskLauncherView: React.FC<TaskLauncherViewProps> = ({
                 onClick={handleLaunch}
               >
                 {launching
-                  ? "Creating Disk Folder & Launching..."
-                  : `Create & Run Job (${totalSelected} Task${totalSelected === 1 ? "" : "s"})`}
+                  ? executionTarget === "remote"
+                    ? "Syncing Git & Launching on Remote..."
+                    : "Creating Disk Folder & Launching..."
+                  : executionTarget === "remote"
+                    ? `Launch on Remote (${totalSelected} Task${totalSelected === 1 ? "" : "s"})`
+                    : `Create & Run Job (${totalSelected} Task${totalSelected === 1 ? "" : "s"})`}
               </button>
             </div>
           </div>

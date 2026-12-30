@@ -5,7 +5,11 @@ import type {
   LLMConfigDTO,
   LLMStatusResponse,
   RemoteControlResult,
+  RemoteDockerSetupResponse,
+  RemoteJobsListResponse,
   RemoteModelPreset,
+  RemoteSyncAllResponse,
+  RemoteSyncResult,
   StepTraceEvent,
   WorkspaceValidationResponse,
 } from "../types/api";
@@ -64,6 +68,43 @@ export const apiClient = {
     return requestJson(`/api/jobs/${encodeURIComponent(jobId)}/rerun`, {
       method: "POST",
       body: JSON.stringify({ failed_only: failedOnly }),
+    });
+  },
+
+  listRemoteJobs(): Promise<RemoteJobsListResponse> {
+    return requestJson("/api/jobs/remote/list");
+  },
+
+  syncJobTraces(jobId: string): Promise<RemoteSyncResult> {
+    return requestJson(`/api/jobs/${encodeURIComponent(jobId)}/sync`, {
+      method: "POST",
+    });
+  },
+
+  syncAllRemoteJobs(): Promise<RemoteSyncAllResponse> {
+    return requestJson("/api/jobs/remote/sync-all", {
+      method: "POST",
+    });
+  },
+
+  setJobAutoSync(jobId: string, enabled: boolean): Promise<JobManifest> {
+    return requestJson(`/api/jobs/${encodeURIComponent(jobId)}/auto-sync`, {
+      method: "POST",
+      body: JSON.stringify({ enabled }),
+    });
+  },
+
+  setupRemoteDocker(rebuild = false): Promise<RemoteDockerSetupResponse> {
+    return requestJson("/api/jobs/remote/setup-docker", {
+      method: "POST",
+      body: JSON.stringify({ rebuild }),
+    });
+  },
+
+  setupRemoteVenv(rebuild = false): Promise<RemoteDockerSetupResponse> {
+    return requestJson("/api/jobs/remote/setup-venv", {
+      method: "POST",
+      body: JSON.stringify({ rebuild }),
     });
   },
 

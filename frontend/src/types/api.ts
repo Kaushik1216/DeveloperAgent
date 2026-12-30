@@ -34,6 +34,67 @@ export interface CreateJobPayload {
   extra_system_instructions?: string;
   use_tunnel: boolean;
   verify_tests: boolean;
+  execution_target?: "local" | "remote";
+  execution_backend?: "docker" | "venv";
+  git_ref?: string;
+  model_name?: string;
+  auto_sync_traces?: boolean;
+}
+
+export interface RemoteJobSummary {
+  job_id: string;
+  name: string;
+  status: string;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+  agent_commit: string;
+  agent_branch: string;
+  requested_git_ref: string;
+  model_name: string;
+  tasks_count: number;
+  remote_steps_count: number;
+  remote_job_dir: string;
+  exists_locally: boolean;
+  local_status: string;
+  local_steps_count: number;
+  sync_status: string;
+  sync_error: string | null;
+  last_synced_at: string | null;
+  auto_sync_traces: boolean;
+}
+
+export interface RemoteJobsListResponse {
+  ok: boolean;
+  error: string | null;
+  remote_host: string;
+  items: RemoteJobSummary[];
+}
+
+export interface RemoteSyncResult {
+  ok: boolean;
+  job_id: string;
+  message: string;
+  error: string | null;
+  synced_files: number;
+  synced_steps: number;
+  last_synced_at: string | null;
+  job: JobManifest | null;
+}
+
+export interface RemoteSyncAllResponse {
+  ok: boolean;
+  error: string | null;
+  synced: number;
+  failed: number;
+  results: RemoteSyncResult[];
+}
+
+export interface RemoteDockerSetupResponse {
+  ok: boolean;
+  message: string;
+  stdout: string;
+  stderr: string;
 }
 
 export interface WorkspaceValidationResponse {
@@ -96,6 +157,21 @@ export interface JobManifest {
   extra_system_instructions?: string;
   use_tunnel: boolean;
   verify_tests: boolean;
+  execution_target?: "local" | "remote" | string;
+  execution_backend?: "docker" | "venv" | string;
+  agent_commit?: string;
+  agent_branch?: string;
+  agent_dirty?: boolean | null;
+  requested_git_ref?: string;
+  model_name?: string;
+  remote_host?: string;
+  remote_project_dir?: string;
+  remote_job_dir?: string;
+  remote_pid?: number | null;
+  sync_status?: string;
+  sync_error?: string | null;
+  last_synced_at?: string | null;
+  auto_sync_traces?: boolean;
   tasks: TaskRunRecord[];
 }
 

@@ -12,8 +12,48 @@ interface ObservabilityViewProps {
   onChangeSelection: (jobId: string, taskFolder: string) => void;
 }
 
-type InspectorTab = "tools" | "prompt" | "memory" | "llm" | "raw";
+type InspectorTab = "tools" | "prompt" | "exact_prompt" | "memory" | "llm" | "raw";
+type ExactPromptFormat = "combined" | "combined_with_tools" | "payload_json";
 type StepFilter = "all" | "errors" | "mutating";
+
+function formatCombinedPrompt(
+  messages: Array<Record<string, unknown>>,
+  tools: Array<Record<string, unknown>> | null,
+  includeTools: boolean
+): string {
+  const sections: string[] = messages.map((msg, idx) => {
+    const role = String(msg.role ?? "unknown").toUpperCase();
+    const metaParts: string[] = [];
+    if (typeof msg.name === "string" && msg.name) {
+      metaParts.push(`name=${msg.name}`);
+    }
+    if (typeof msg.tool_call_id === "string" && msg.tool_call_id) {
+      metaParts.push(`tool_call_id=${msg.tool_call_id}`);
+    }
+    const metaSuffix = metaParts.length > 0 ? ` (${metaParts.join(", ")})` : "";
+    const header = `=== [${idx + 1}] ${role}${metaSuffix} ===`;
+
+    const parts: string[] = [];
+    if (typeof msg.content === "string") {
+      if (msg.content.length > 0) parts.push(msg.content);
+    } else if (msg.content !== undefined && msg.content !== null) {
+      parts.push(JSON.stringify(msg.content, null, 2));
+    }
+
+    if (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
+      parts.push(`[tool_calls]\n${JSON.stringify(msg.tool_calls, null, 2)}`);
+    }
+
+    const body = parts.length > 0 ? parts.join("\n\n") : "(empty)";
+    return `${header}\n${body}`;
+  });
+
+  if (includeTools && tools && tools.length > 0) {
+    sections.push(`=== TOOL SCHEMAS (${tools.length}) ===\n${JSON.stringify(tools, null, 2)}`);
+  }
+
+  return sections.join("\n\n");
+}
 
 export const ObservabilityView: React.FC<ObservabilityViewProps> = ({
   jobs,
@@ -29,7 +69,10 @@ export const ObservabilityView: React.FC<ObservabilityViewProps> = ({
   const [showTaskSummary, setShowTaskSummary] = useState<boolean>(false);
   const [expandedMsgs, setExpandedMsgs] = useState<Record<number, boolean>>({});
   const [tab, setTab] = useState<InspectorTab>("tools");
+  const [exactPromptFormat, setExactPromptFormat] = useState<ExactPromptFormat>("combined");
   const [liveConnected, setLiveConnected] = useState(false);
+  const [syncingRemote, setSyncingRemote] = useState(false);
+  const [remoteSyncMsg, setRemoteSyncMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
   const autoFollowRef = useRef(autoFollow);
   autoFollowRef.current = autoFollow;
@@ -52,6 +95,7 @@ export const ObservabilityView: React.FC<ObservabilityViewProps> = ({
   useEffect(() => {
     setAutoFollow(true);
     setExpandedMsgs({});
+    setRemoteSyncMsg(null);
   }, [activeJob?.job_id, activeTask?.task_folder]);
 
   // Load persisted step_*.json files from disk whenever job or task changes.
@@ -149,6 +193,62 @@ export const ObservabilityView: React.FC<ObservabilityViewProps> = ({
     [filteredSteps, currentStep]
   );
 
+  const hasPromptTools = Boolean(currentStep?.prompt.tools && currentStep.prompt.tools.length > 0);
+  const effectiveExactPromptFormat: ExactPromptFormat =
+    exactPromptFormat === "combined_with_tools" && !hasPromptTools ? "combined" : exactPromptFormat;
+
+  const exactPromptText = useMemo(() => {
+    if (!currentStep) return "";
+    const { messages, tools } = currentStep.prompt;
+    if (effectiveExactPromptFormat === "payload_json") {
+      const payload = tools && tools.length > 0 ? { messages, tools } : { messages };
+      return JSON.stringify(payload, null, 2);
+    }
+    return formatCombinedPrompt(messages, tools, effectiveExactPromptFormat === "combined_with_tools");
+  }, [currentStep, effectiveExactPromptFormat]);
+
+  const handleSyncRemoteNow = async () => {
+    if (!activeJob) return;
+    setSyncingRemote(true);
+    setRemoteSyncMsg(null);
+    try {
+      const res = await apiClient.syncJobTraces(activeJob.job_id);
+      if (res.ok) {
+        setRemoteSyncMsg({ ok: true, text: res.message || "Traces synced." });
+        if (activeTask) {
+          const loaded = await apiClient.listTaskSteps(activeJob.job_id, activeTask.task_folder);
+          setSteps(loaded.items);
+          setTaskDir(loaded.task_dir);
+        }
+      } else {
+        setRemoteSyncMsg({ ok: false, text: res.error || "Sync failed." });
+      }
+    } catch (err) {
+      setRemoteSyncMsg({
+        ok: false,
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setSyncingRemote(false);
+    }
+  };
+
+  const handleToggleRemoteAutoSync = async () => {
+    if (!activeJob) return;
+    try {
+      const updated = await apiClient.setJobAutoSync(activeJob.job_id, !activeJob.auto_sync_traces);
+      setRemoteSyncMsg({
+        ok: true,
+        text: `Auto-sync turned ${updated.auto_sync_traces ? "ON" : "OFF"} for ${updated.job_id}.`,
+      });
+    } catch (err) {
+      setRemoteSyncMsg({
+        ok: false,
+        text: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
   if (!activeJob) {
     return (
       <div className="glass-card">
@@ -170,8 +270,45 @@ export const ObservabilityView: React.FC<ObservabilityViewProps> = ({
             Live &amp; persisted JSON trace viewer (<code>{taskDir || `jobs/${activeJob.job_id}/...`}</code>)
           </p>
         </div>
-        <div className="row-gap">
+        <div className="row-gap" style={{ flexWrap: "wrap" }}>
           <StatusBadge status={activeJob.status} />
+          <span
+            className="badge"
+            style={{
+              border: "1px solid var(--glass-border)",
+              color: activeJob.execution_target === "remote" ? "var(--accent)" : "var(--emerald)",
+            }}
+          >
+            {activeJob.execution_target === "remote" ? "REMOTE" : "LOCAL"}
+          </span>
+          {activeJob.agent_commit && (
+            <span className="nav-pill mono" title={`agent commit: ${activeJob.agent_commit}`}>
+              commit: {activeJob.agent_commit.slice(0, 7)}
+              {activeJob.agent_dirty ? "*" : ""}
+            </span>
+          )}
+          {activeJob.model_name && (
+            <span className="nav-pill mono">{activeJob.model_name}</span>
+          )}
+          {activeJob.execution_target === "remote" && (
+            <>
+              <button
+                type="button"
+                className="pill-btn"
+                disabled={syncingRemote}
+                onClick={() => void handleSyncRemoteNow()}
+              >
+                {syncingRemote ? "Syncing…" : "Sync Remote Traces"}
+              </button>
+              <button
+                type="button"
+                className={`pill-btn ${activeJob.auto_sync_traces ? "active" : ""}`}
+                onClick={() => void handleToggleRemoteAutoSync()}
+              >
+                Auto-sync: {activeJob.auto_sync_traces ? "ON" : "OFF"}
+              </button>
+            </>
+          )}
           {liveConnected && (activeJob.status === "RUNNING" || activeJob.status === "QUEUED") ? (
             <span className="nav-pill" style={{ color: "var(--emerald)" }}>● SSE Live</span>
           ) : null}
@@ -194,6 +331,33 @@ export const ObservabilityView: React.FC<ObservabilityViewProps> = ({
           <span className="nav-pill">{steps.length} step JSON(s)</span>
         </div>
       </div>
+
+      {activeJob.execution_target === "remote" && (activeJob.sync_error || remoteSyncMsg) && (
+        <div
+          className="alert-banner row-between"
+          style={{
+            borderColor:
+              activeJob.sync_error || (remoteSyncMsg && !remoteSyncMsg.ok)
+                ? "rgba(251,191,36,0.45)"
+                : "rgba(52,211,153,0.45)",
+            color:
+              activeJob.sync_error || (remoteSyncMsg && !remoteSyncMsg.ok)
+                ? "#fde68a"
+                : "#6ee7b7",
+          }}
+        >
+          <span>
+            {remoteSyncMsg
+              ? remoteSyncMsg.text
+              : `Remote sync warning: ${activeJob.sync_error} (cached local steps remain viewable).`}
+          </span>
+          {activeJob.last_synced_at && (
+            <span className="mono" style={{ fontSize: "0.73rem" }}>
+              last synced: {new Date(activeJob.last_synced_at).toLocaleTimeString()}
+            </span>
+          )}
+        </div>
+      )}
 
       <div className="glass-card" style={{ marginBottom: "1rem" }}>
         <div className="form-grid">
@@ -476,6 +640,7 @@ export const ObservabilityView: React.FC<ObservabilityViewProps> = ({
                   [
                     ["tools", `Tool Calls (${currentStep.tool_executions.length})`],
                     ["prompt", `Prompt to LLM (${currentStep.prompt.messages.length} msgs)`],
+                    ["exact_prompt", "Exact Prompt String"],
                     ["memory", "Memory Snapshot"],
                     ["llm", "LLM Response & Thinking"],
                     ["raw", "Raw Step JSON"],
@@ -693,6 +858,59 @@ export const ObservabilityView: React.FC<ObservabilityViewProps> = ({
                       </pre>
                     </div>
                   )}
+                </div>
+              )}
+
+              {tab === "exact_prompt" && (
+                <div style={{ display: "flex", flexDirection: "column", gap: "0.7rem" }}>
+                  <div className="glass-subcard">
+                    <div className="row-between" style={{ flexWrap: "wrap", gap: "0.5rem" }}>
+                      <div className="row-gap" style={{ flexWrap: "wrap" }}>
+                        {(
+                          [
+                            ["combined", "Combined String"],
+                            ...(currentStep.prompt.tools && currentStep.prompt.tools.length > 0
+                              ? [["combined_with_tools", `Combined + Tools (${currentStep.prompt.tools.length})`]]
+                              : []),
+                            ["payload_json", "Payload JSON"],
+                          ] as Array<[ExactPromptFormat, string]>
+                        ).map(([fk, flabel]) => (
+                          <button
+                            key={fk}
+                            type="button"
+                            className={`pill-btn ${effectiveExactPromptFormat === fk ? "active" : ""}`}
+                            onClick={() => setExactPromptFormat(fk)}
+                          >
+                            {flabel}
+                          </button>
+                        ))}
+                      </div>
+                      <div className="row-gap" style={{ flexWrap: "wrap" }}>
+                        <span className="nav-pill mono">
+                          {currentStep.prompt.messages.length} msgs
+                        </span>
+                        <span className="nav-pill mono">
+                          {exactPromptText.length.toLocaleString()} chars
+                        </span>
+                        <span className="nav-pill mono">
+                          est: {currentStep.prompt.estimated_tokens} tok
+                        </span>
+                        <CopyButton text={exactPromptText} label="Copy Prompt" />
+                      </div>
+                    </div>
+                    <div style={{ marginTop: "0.45rem", fontSize: "0.76rem", color: "var(--text-muted)" }}>
+                      Full combined prompt sent for step {currentStep.step_index} from{" "}
+                      <code>step_{String(currentStep.step_index).padStart(4, "0")}.json</code>{" "}
+                      (<code>prompt.messages</code>
+                      {effectiveExactPromptFormat !== "combined" && hasPromptTools
+                        ? " + prompt.tools"
+                        : ""}
+                      ; model-specific chat template tokens are applied server-side by the LLM endpoint).
+                    </div>
+                    <pre className="code-block" style={{ maxHeight: "65vh" }}>
+                      {exactPromptText || "(empty)"}
+                    </pre>
+                  </div>
                 </div>
               )}
 
