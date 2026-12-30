@@ -105,6 +105,16 @@ _MISSING_OPT_ASSERT_RE = re.compile(
     r"AssertionError:\s+([a-zA-Z0-9_.-]+)\s+must be installed",
     re.IGNORECASE,
 )
+_LOCAL_GIT_EXCLUDE_RULES = (
+    "__pycache__/",
+    "*.pyc",
+    ".pytest_cache/",
+    "*.egg-info/",
+    ".pdm-build/",
+    "build/",
+    "dist/",
+    ".coverage",
+)
 
 
 def _extract_missing_modules(output: str) -> list[str]:
@@ -351,7 +361,20 @@ class TaskWorkspaceManager:
             cmd = self._build_scoped_test_command(task.test_patch)
 
             env = dict(os.environ)
-            env.update({"CI": "true", "GIT_TERMINAL_PROMPT": "0", "PAGER": "cat"})
+            py_paths = [str(verify_dir)]
+            if (verify_dir / "src").is_dir():
+                py_paths.append(str(verify_dir / "src"))
+            if env.get("PYTHONPATH"):
+                py_paths.append(env["PYTHONPATH"])
+            env.update(
+                {
+                    "CI": "true",
+                    "GIT_TERMINAL_PROMPT": "0",
+                    "PAGER": "cat",
+                    "PYTHONDONTWRITEBYTECODE": "1",
+                    "PYTHONPATH": os.pathsep.join(py_paths),
+                }
+            )
             try:
                 test_proc = subprocess.run(
                     cmd,
@@ -486,6 +509,17 @@ class TaskWorkspaceManager:
             return
         # Ignore POSIX executable-bit diffs when tarball snapshots are extracted on Windows.
         _run_git(dest, ["config", "core.filemode", "false"], check=False)
+        # Keep pytest/build cache artifacts out of git diff in non-Docker runs.
+        exc_file = dest / ".git" / "info" / "exclude"
+        try:
+            exc_file.parent.mkdir(parents=True, exist_ok=True)
+            existing = exc_file.read_text(encoding="utf-8", errors="replace").splitlines() if exc_file.exists() else []
+            missing = [r for r in _LOCAL_GIT_EXCLUDE_RULES if r not in existing]
+            if missing:
+                with exc_file.open("a", encoding="utf-8") as fh:
+                    fh.write("\n" + "\n".join(missing) + "\n")
+        except OSError:
+            pass
         target_ref = "HEAD"
         if base_commit and base_commit != "HEAD":
             probe = _run_git(dest, ["rev-parse", "--verify", "--quiet", f"{base_commit}^{{commit}}"], check=False)

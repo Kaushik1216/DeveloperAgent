@@ -134,6 +134,23 @@ class JobManifest:
     extra_system_instructions: str = ""
     use_tunnel: bool = False
     verify_tests: bool = True
+    # Execution target & git provenance
+    execution_target: str = "local"
+    execution_backend: str = "docker"
+    agent_commit: str = ""
+    agent_branch: str = ""
+    agent_dirty: bool | None = None
+    requested_git_ref: str = ""
+    model_name: str = ""
+    # Remote execution & trace sync metadata
+    remote_host: str = ""
+    remote_project_dir: str = ""
+    remote_job_dir: str = ""
+    remote_pid: int | None = None
+    sync_status: str = ""
+    sync_error: str | None = None
+    last_synced_at: str | None = None
+    auto_sync_traces: bool = False
     tasks: list[TaskRunRecord] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -157,6 +174,21 @@ class JobManifest:
             "extra_system_instructions": self.extra_system_instructions,
             "use_tunnel": self.use_tunnel,
             "verify_tests": self.verify_tests,
+            "execution_target": self.execution_target,
+            "execution_backend": self.execution_backend,
+            "agent_commit": self.agent_commit,
+            "agent_branch": self.agent_branch,
+            "agent_dirty": self.agent_dirty,
+            "requested_git_ref": self.requested_git_ref,
+            "model_name": self.model_name,
+            "remote_host": self.remote_host,
+            "remote_project_dir": self.remote_project_dir,
+            "remote_job_dir": self.remote_job_dir,
+            "remote_pid": self.remote_pid,
+            "sync_status": self.sync_status,
+            "sync_error": self.sync_error,
+            "last_synced_at": self.last_synced_at,
+            "auto_sync_traces": self.auto_sync_traces,
             "tasks": [t.to_dict() for t in self.tasks],
         }
 
@@ -198,5 +230,28 @@ class JobManifest:
             extra_system_instructions=str(data.get("extra_system_instructions") or ""),
             use_tunnel=bool(data.get("use_tunnel", False)),
             verify_tests=bool(data.get("verify_tests", True)),
+            execution_target=str(data.get("execution_target") or "local"),
+            execution_backend=str(data.get("execution_backend") or "docker"),
+            agent_commit=str(data.get("agent_commit") or ""),
+            agent_branch=str(data.get("agent_branch") or ""),
+            agent_dirty=(
+                bool(data["agent_dirty"])
+                if data.get("agent_dirty") is not None
+                else None
+            ),
+            requested_git_ref=str(data.get("requested_git_ref") or ""),
+            model_name=str(data.get("model_name") or ""),
+            remote_host=str(data.get("remote_host") or ""),
+            remote_project_dir=str(data.get("remote_project_dir") or ""),
+            remote_job_dir=str(data.get("remote_job_dir") or ""),
+            remote_pid=(
+                int(data["remote_pid"])
+                if data.get("remote_pid") is not None
+                else None
+            ),
+            sync_status=str(data.get("sync_status") or ""),
+            sync_error=data.get("sync_error"),
+            last_synced_at=data.get("last_synced_at"),
+            auto_sync_traces=bool(data.get("auto_sync_traces", False)),
             tasks=[TaskRunRecord.from_dict(t) for t in (data.get("tasks") or [])],
         )

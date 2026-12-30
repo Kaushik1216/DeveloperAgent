@@ -29,6 +29,7 @@ from src.prompt.builder import PromptConfig
 from src.tools.factory import create_default_registry
 
 from .catalog import TaskCatalogService
+from .git_info import capture_agent_git_metadata
 from .models import (
     JobManifest,
     JobStatus,
@@ -103,11 +104,22 @@ class JobManager:
         self._cancel_events: dict[str, threading.Event] = {}
         self._active_clients: dict[str, LLMClientProtocol] = {}
 
-    def _make_workspace_manager(self) -> TaskWorkspaceManager:
+    def _make_workspace_manager(
+        self,
+        *,
+        use_docker: bool = True,
+        sandbox_python: str | None = None,
+    ) -> TaskWorkspaceManager:
         """Build a ``TaskWorkspaceManager`` via injected factory or default class."""
         if self._workspace_manager_factory is not None:
             return self._workspace_manager_factory(self.catalog.snapshots_dir)
-        return TaskWorkspaceManager(self.catalog.snapshots_dir, use_docker=True)
+        if not use_docker and sandbox_python:
+            return TaskWorkspaceManager(
+                self.catalog.snapshots_dir,
+                use_docker=False,
+                test_command=f'"{sandbox_python}" -m pytest',
+            )
+        return TaskWorkspaceManager(self.catalog.snapshots_dir, use_docker=use_docker)
 
     def shutdown(self) -> None:
         """Shut down the background worker pool cleanly during server teardown."""
@@ -130,6 +142,8 @@ class JobManager:
         extra_system_instructions: str = "",
         use_tunnel: bool = False,
         verify_tests: bool = True,
+        execution_backend: str = "docker",
+        model_name: str = "",
     ) -> JobManifest:
         """Persist a new job folder + task subfolders on disk and schedule execution.
 
@@ -170,6 +184,8 @@ class JobManager:
                 )
             )
 
+        git_meta = capture_agent_git_metadata()
+        resolved_model = model_name.strip() or os.getenv("LLM_MODEL", "").strip()
         manifest = JobManifest(
             job_id=job_id,
             name=name.strip() or job_id,
@@ -186,6 +202,13 @@ class JobManager:
             extra_system_instructions=extra_system_instructions,
             use_tunnel=use_tunnel,
             verify_tests=verify_tests,
+            execution_target="local",
+            execution_backend="venv" if execution_backend == "venv" else "docker",
+            agent_commit=git_meta.commit,
+            agent_branch=git_meta.branch,
+            agent_dirty=git_meta.dirty,
+            requested_git_ref=git_meta.branch or "",
+            model_name=resolved_model,
             tasks=task_records,
         )
         self.store.create_job_layout(manifest)
@@ -246,6 +269,8 @@ class JobManager:
             extra_system_instructions=source.extra_system_instructions,
             use_tunnel=source.use_tunnel,
             verify_tests=source.verify_tests,
+            execution_backend=source.execution_backend,
+            model_name=source.model_name,
         )
 
     def cancel_job(self, job_id: str) -> JobManifest | None:
@@ -564,6 +589,79 @@ class JobManager:
             return passed
         return state.status == AgentStatus.COMPLETED
 
+    def _run_venv_benchmark_task(
+        self,
+        *,
+        manifest: JobManifest,
+        task_rec: TaskRunRecord,
+        llm_client: LLMClientProtocol,
+        agent_cfg: AgentConfig,
+        composite_sink: CompositeTraceSink,
+        tdir: Path,
+        cancel_event: threading.Event | None,
+    ) -> bool:
+        """Execute one benchmark task using the shared host Python env and git-diff cross-verification."""
+        eval_task = self.catalog.get_eval_task(task_rec.instance_id)
+        if eval_task is None:
+            raise FileNotFoundError(
+                f"Full task specification for '{task_rec.instance_id}' not found locally at "
+                f"'{self.catalog.tasks_jsonl_path}'. Supply a custom workspace_path + prompt "
+                "or ensure dataset/tasks.jsonl + snapshots are present."
+            )
+
+        sandbox_py = os.getenv("REMOTE_SANDBOX_PYTHON", "").strip() or None
+        ws_mgr = self._make_workspace_manager(use_docker=False, sandbox_python=sandbox_py)
+        with ws_mgr.open_task_workspace(eval_task) as workspace:
+            registry = create_default_registry(
+                workspace,
+                shell_timeout_s=manifest.shell_timeout_s,
+            )
+            agent = ReactAgent(
+                llm_client=llm_client,
+                registry=registry,
+                workspace_root=workspace,
+                config=agent_cfg,
+                trace_sink=composite_sink,
+            )
+            state = agent.run(
+                eval_task.problem_statement,
+                task_id=eval_task.instance_id,
+                job_id=manifest.job_id,
+                trajectory_path=tdir / "raw_trajectory.jsonl",
+                cancel_event=cancel_event,
+            )
+            task_rec.generated_patch = ws_mgr.capture_git_diff(workspace)
+            self.store.save_patch(manifest.job_id, task_rec.task_folder, task_rec.generated_patch)
+
+        if manifest.verify_tests:
+            from src.tools.formatting import cap_head_tail_output
+
+            verification = ws_mgr.verify_patch(eval_task, task_rec.generated_patch)
+            capped_out, _ = cap_head_tail_output(
+                verification.output,
+                4000,
+                label="pytest output",
+            )
+            task_rec.verification = {
+                "passed": verification.passed,
+                "patch_applied": verification.patch_applied,
+                "test_patch_applied": verification.test_patch_applied,
+                "exit_code": verification.exit_code,
+                "error": verification.error,
+                "output": capped_out,
+            }
+
+        self._apply_agent_state(manifest.job_id, task_rec, state)
+        if task_rec.verification is not None:
+            passed = bool(task_rec.verification["passed"])
+            task_rec.status = TaskRunStatus.COMPLETED if passed else TaskRunStatus.FAILED
+            if not passed and not task_rec.failure_reason:
+                task_rec.failure_reason = task_rec.verification.get("error") or "Verification failed."
+            self.store.save_task(manifest.job_id, task_rec)
+            self.event_bus.publish(manifest.job_id, "task_status", task_rec.to_dict())
+            return passed
+        return state.status == AgentStatus.COMPLETED
+
     def _run_single_task(
         self,
         manifest: JobManifest,
@@ -583,10 +681,11 @@ class JobManager:
         disk_sink = DiskStepTraceSink(tdir)
         live_sink = EventBusStepSink(self.event_bus, manifest.job_id)
         composite_sink = CompositeTraceSink([disk_sink, live_sink])
+        use_docker = (not bool(task_input.workspace_path)) and (manifest.execution_backend != "venv")
         agent_cfg = self._build_agent_config(
             manifest,
             llm_client,
-            use_docker=not bool(task_input.workspace_path),
+            use_docker=use_docker,
             test_artifacts_dir=tdir,
         )
 
@@ -596,6 +695,16 @@ class JobManager:
                     manifest=manifest,
                     task_rec=task_rec,
                     workspace_path=task_input.workspace_path,
+                    llm_client=llm_client,
+                    agent_cfg=agent_cfg,
+                    composite_sink=composite_sink,
+                    tdir=tdir,
+                    cancel_event=cancel_event,
+                )
+            if manifest.execution_backend == "venv":
+                return self._run_venv_benchmark_task(
+                    manifest=manifest,
+                    task_rec=task_rec,
                     llm_client=llm_client,
                     agent_cfg=agent_cfg,
                     composite_sink=composite_sink,
