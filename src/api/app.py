@@ -12,6 +12,7 @@ from fastapi.staticfiles import StaticFiles
 
 from src.jobs.catalog import TaskCatalogService
 from src.jobs.executor import JobManager
+from src.jobs.remote_service import RemoteJobService
 
 from .llm_service import RemoteLLMService
 from .routes import jobs as jobs_routes
@@ -22,6 +23,7 @@ from .routes import tasks as tasks_routes
 def create_app(
     *,
     job_manager: JobManager | None = None,
+    remote_job_service: RemoteJobService | None = None,
     catalog: TaskCatalogService | None = None,
     llm_service: RemoteLLMService | None = None,
     frontend_dist_dir: str | Path = "frontend/dist",
@@ -32,6 +34,15 @@ def create_app(
     """
     resolved_catalog = catalog if catalog is not None else TaskCatalogService()
     resolved_manager = job_manager if job_manager is not None else JobManager(catalog=resolved_catalog)
+    resolved_remote = (
+        remote_job_service
+        if remote_job_service is not None
+        else RemoteJobService(
+            store=resolved_manager.store,
+            catalog=resolved_catalog,
+            event_bus=resolved_manager.event_bus,
+        )
+    )
     resolved_llm = llm_service if llm_service is not None else RemoteLLMService()
 
     @asynccontextmanager
@@ -39,10 +50,12 @@ def create_app(
         """Release worker threads and managed SSH tunnels cleanly on server shutdown."""
         app.state.catalog = resolved_catalog
         app.state.job_manager = resolved_manager
+        app.state.remote_job_service = resolved_remote
         app.state.llm_service = resolved_llm
         try:
             yield
         finally:
+            resolved_remote.shutdown()
             resolved_manager.shutdown()
             resolved_llm.shutdown()
 

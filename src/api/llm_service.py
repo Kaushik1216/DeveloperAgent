@@ -49,6 +49,15 @@ REMOTE_MODEL_PRESETS: tuple[RemoteModelPreset, ...] = (
         default_max_model_len=65536,
         context_options=[16384, 32768, 65536, 131072, 262144],
     ),
+    RemoteModelPreset(
+        model_id="qwen3-8b-awq",
+        label="Qwen 3 8B AWQ (Low VRAM · 128K)",
+        script="scripts/start_vllm_qwen3_8b.sh",
+        model_path="/bhallukah/b23029/b21145/models/Qwen3-8B-AWQ",
+        tmux_session="vllm_qwen3_8b",
+        default_max_model_len=131072,
+        context_options=[16384, 32768, 65536, 131072],
+    ),
 )
 
 _PRESETS_BY_ID: dict[str, RemoteModelPreset] = {p.model_id: p for p in REMOTE_MODEL_PRESETS}

@@ -72,6 +72,37 @@ class CreateJobRequest(BaseModel):
     )
     use_tunnel: bool = False
     verify_tests: bool = True
+    execution_target: Literal["local", "remote"] = "local"
+    execution_backend: Literal["docker", "venv"] = Field(
+        default="docker",
+        description="Sandbox backend: 'docker' (isolated containers) or 'venv' (shared host Python env + git diff verify).",
+    )
+    git_ref: str = Field(
+        default="main",
+        max_length=128,
+        description="Branch or commit SHA to sync on remote server (defaults to latest origin/main).",
+    )
+    model_name: str = Field(
+        default="",
+        max_length=200,
+        description="Optional model ID override recorded on the job (and passed to remote runner).",
+    )
+    auto_sync_traces: bool = Field(
+        default=True,
+        description="For remote jobs, periodically fetch trace files into local jobs/ while running.",
+    )
+
+
+class AutoSyncRequest(BaseModel):
+    """Toggle background live trace syncing for a remote job."""
+
+    enabled: bool
+
+
+class RemoteDockerSetupRequest(BaseModel):
+    """Options for setting up/building the sandbox Docker image on the remote server."""
+
+    rebuild: bool = False
 
 
 class RerunJobRequest(BaseModel):
