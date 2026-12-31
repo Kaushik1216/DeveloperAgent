@@ -40,7 +40,14 @@ def _safe_rmtree(path: Path) -> None:
         shutil.rmtree(path, onerror=_force_remove_readonly)
 
 
-def _run_git(cwd: Path, args: list[str], *, check: bool = True, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+def _run_git(
+    cwd: Path,
+    args: list[str],
+    *,
+    check: bool = True,
+    input_text: str | None = None,
+    timeout_s: float = 300.0,
+) -> subprocess.CompletedProcess[str]:
     """Execute a git subcommand inside ``cwd`` with UTF-8 decoding and optional stdin patch.
 
     Exists to centralize git subprocess flags, preserve LF line endings on Windows stdin, and format errors.
@@ -57,7 +64,7 @@ def _run_git(cwd: Path, args: list[str], *, check: bool = True, input_text: str 
         cwd=str(cwd),
         input=stdin_bytes,
         capture_output=True,
-        timeout=60.0,
+        timeout=timeout_s,
         check=False,
     )
     proc = subprocess.CompletedProcess(
@@ -526,5 +533,5 @@ class TaskWorkspaceManager:
             # Fall back to snapshot HEAD/export_ref when shallow archives omit the upstream base SHA.
             if probe.returncode == 0:
                 target_ref = base_commit
-        _run_git(dest, ["reset", "--hard", target_ref], check=True)
-        _run_git(dest, ["clean", "-fd"], check=True)
+        _run_git(dest, ["reset", "--hard", target_ref], check=True, timeout_s=300.0)
+        _run_git(dest, ["clean", "-fd"], check=True, timeout_s=300.0)

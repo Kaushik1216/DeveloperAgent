@@ -866,6 +866,19 @@ class RemoteJobService:
                     if not remote_manifest.model_name:
                         remote_manifest.model_name = existing_local.model_name
 
+                # Overlay per-task task.json files onto job.json so mid-run RUNNING/FAILED/steps updates show live.
+                merged_tasks: list[TaskRunRecord] = []
+                for trec in remote_manifest.tasks:
+                    tf = target_jdir / trec.task_folder / "task.json"
+                    if tf.is_file():
+                        try:
+                            merged_tasks.append(TaskRunRecord.from_dict(json.loads(tf.read_text(encoding="utf-8"))))
+                            continue
+                        except (OSError, ValueError, KeyError):
+                            pass
+                    merged_tasks.append(trec)
+                remote_manifest.tasks = merged_tasks
+
                 self.store.save_job(remote_manifest)
                 synced_files += 1
                 total_steps = _count_steps_in_dir(target_jdir)

@@ -121,13 +121,28 @@ def main(argv: list[str] | None = None) -> int:
     if args.base_url.strip():
         os.environ["LLM_BASE_URL"] = args.base_url.strip()
 
-    # Keep temp workspace extraction off full root partition (/) when shared scratch exists.
-    scratch_base = Path("/bhallukah/b23029/b21145/tmp")
-    if scratch_base.parent.is_dir():
-        scratch_base.mkdir(parents=True, exist_ok=True)
-        os.environ.setdefault("TMPDIR", str(scratch_base))
-        os.environ.setdefault("TEMP", str(scratch_base))
-        os.environ.setdefault("TMP", str(scratch_base))
+    # Prefer fast RAM-backed /dev/shm (when >=5 GiB free) to avoid slow NFS git reset/pytest timeouts,
+    # falling back to /bhallukah scratch so nothing writes to a full root partition (/).
+    chosen_tmp: Path | None = None
+    try:
+        shm_path = Path("/dev/shm")
+        if shm_path.is_dir() and os.access(shm_path, os.W_OK):
+            import shutil
+
+            if shutil.disk_usage(shm_path).free >= 5 * 1024**3:
+                user_tag = os.getenv("USER", "agent")
+                chosen_tmp = shm_path / f"devagent_tmp_{user_tag}"
+    except OSError:
+        chosen_tmp = None
+    if chosen_tmp is None:
+        scratch_base = Path("/bhallukah/b23029/b21145/tmp")
+        if scratch_base.parent.is_dir():
+            chosen_tmp = scratch_base
+    if chosen_tmp is not None:
+        chosen_tmp.mkdir(parents=True, exist_ok=True)
+        os.environ.setdefault("TMPDIR", str(chosen_tmp))
+        os.environ.setdefault("TEMP", str(chosen_tmp))
+        os.environ.setdefault("TMP", str(chosen_tmp))
 
     # In shared-env venv mode, put the shared Python env's bin/ on PATH so run_shell + pytest share it.
     if manifest.execution_backend == "venv":
