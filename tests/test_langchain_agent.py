@@ -385,3 +385,78 @@ def test_step_metrics_callback_handler_records_errors_and_tools() -> None:
     cb.on_llm_error(RuntimeError("boom"), run_id=None)  # type: ignore[arg-type]
     assert cb.tool_events == [{"event": "end", "name": "read_file"}]
     assert cb.llm_errors == ["RuntimeError: boom"]
+
+
+def test_api_create_job_supports_agent_framework_selection_and_rerun(tmp_path: Path) -> None:
+    import time
+
+    from fastapi.testclient import TestClient
+
+    from src.api import RemoteLLMService, create_app
+    from src.jobs import JobDiskStore, JobManager, TaskCatalogService
+
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    (workspace / "hello.py").write_text("x = 1\n", encoding="utf-8")
+
+    def _client_factory() -> FakeLegacyLLMClient:
+        return FakeLegacyLLMClient([FakeRawResponse(content="Checked with LangChain.")])
+
+    store = JobDiskStore(tmp_path / "jobs")
+    catalog = TaskCatalogService(
+        task_id_map_path=tmp_path / "map.json",
+        tasks_jsonl_path=tmp_path / "tasks.jsonl",
+        snapshots_dir=tmp_path / "snaps",
+    )
+    manager = JobManager(
+        store=store,
+        catalog=catalog,
+        event_bus=LiveEventBus(),
+        client_factory=_client_factory,
+        max_workers=1,
+    )
+    app = create_app(
+        job_manager=manager,
+        catalog=catalog,
+        llm_service=RemoteLLMService(dotenv_path=tmp_path / ".env"),
+        frontend_dist_dir=tmp_path / "no_dist",
+    )
+
+    with TestClient(app) as client:
+        res = client.post(
+            "/api/jobs",
+            json={
+                "name": "LangChain Job UI Test",
+                "max_steps": 5,
+                "mode": "native",
+                "agent_framework": "langchain",
+                "verify_tests": False,
+                "tasks": [
+                    {
+                        "task_key": "lc_1",
+                        "problem_statement": "Say ok",
+                        "workspace_path": str(workspace),
+                    }
+                ],
+            },
+        )
+        assert res.status_code == 201
+        created = res.json()
+        assert created["agent_framework"] == "langchain"
+        job_id = created["job_id"]
+
+        deadline = time.monotonic() + 15.0
+        detail: dict[str, Any] = {}
+        while time.monotonic() < deadline:
+            detail = client.get(f"/api/jobs/{job_id}").json()
+            if detail["status"] in {"COMPLETED", "FAILED", "PARTIAL_FAILED"}:
+                break
+            time.sleep(0.1)
+
+        assert detail["status"] == "COMPLETED"
+        assert detail["tasks"][0]["final_answer"] == "Checked with LangChain."
+
+        rerun_res = client.post(f"/api/jobs/{job_id}/rerun", json={"failed_only": False})
+        assert rerun_res.status_code == 201
+        assert rerun_res.json()["agent_framework"] == "langchain"
+

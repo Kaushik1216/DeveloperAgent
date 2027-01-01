@@ -137,6 +137,7 @@ export const JobsView: React.FC<JobsViewProps> = ({
         job.name,
         job.agent_commit || "",
         job.model_name || "",
+        job.agent_framework || "zero_framework",
         job.execution_target || "local",
         ...job.tasks.flatMap((t) => [t.task_key, t.instance_id, t.repo]),
       ]
@@ -368,6 +369,15 @@ export const JobsView: React.FC<JobsViewProps> = ({
               {detailJob.execution_backend && (
                 <span className="nav-pill mono">backend: {detailJob.execution_backend}</span>
               )}
+              <span
+                className="nav-pill mono"
+                style={{
+                  color:
+                    detailJob.agent_framework === "langchain" ? "var(--accent)" : undefined,
+                }}
+              >
+                agent: {detailJob.agent_framework || "zero_framework"}
+              </span>
               {detailJob.agent_commit && (
                 <span className="nav-pill mono" title={`agent commit: ${detailJob.agent_commit}`}>
                   commit: {shortCommit(detailJob.agent_commit)}
@@ -873,6 +883,11 @@ export const JobsView: React.FC<JobsViewProps> = ({
                     </span>
                     {job.execution_backend === "venv" && (
                       <span className="nav-pill mono">venv</span>
+                    )}
+                    {job.agent_framework === "langchain" && (
+                      <span className="nav-pill mono" style={{ color: "var(--accent)" }}>
+                        langchain
+                      </span>
                     )}
                     {job.agent_commit && (
                       <span className="nav-pill mono" title={`agent commit: ${job.agent_commit}`}>

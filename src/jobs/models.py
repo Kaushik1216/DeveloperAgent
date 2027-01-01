@@ -140,6 +140,7 @@ class JobManifest:
     # Execution target & git provenance
     execution_target: str = "local"
     execution_backend: str = "docker"
+    agent_framework: str = "zero_framework"
     agent_commit: str = ""
     agent_branch: str = ""
     agent_dirty: bool | None = None
@@ -181,6 +182,7 @@ class JobManifest:
             "verify_tests": self.verify_tests,
             "execution_target": self.execution_target,
             "execution_backend": self.execution_backend,
+            "agent_framework": self.agent_framework,
             "agent_commit": self.agent_commit,
             "agent_branch": self.agent_branch,
             "agent_dirty": self.agent_dirty,
@@ -241,6 +243,9 @@ class JobManifest:
             verify_tests=bool(data.get("verify_tests", True)),
             execution_target=str(data.get("execution_target") or "local"),
             execution_backend=str(data.get("execution_backend") or "docker"),
+            agent_framework=(
+                "langchain" if data.get("agent_framework") == "langchain" else "zero_framework"
+            ),
             agent_commit=str(data.get("agent_commit") or ""),
             agent_branch=str(data.get("agent_branch") or ""),
             agent_dirty=(

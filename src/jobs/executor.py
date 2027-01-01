@@ -209,6 +209,7 @@ class JobManager:
         use_tunnel: bool = False,
         verify_tests: bool = True,
         execution_backend: str = "docker",
+        agent_framework: str = "zero_framework",
         model_name: str = "",
     ) -> JobManifest:
         """Persist a new job folder + task subfolders on disk and schedule execution.
@@ -274,6 +275,7 @@ class JobManager:
             verify_tests=verify_tests,
             execution_target="local",
             execution_backend="venv" if execution_backend == "venv" else "docker",
+            agent_framework="langchain" if agent_framework == "langchain" else "zero_framework",
             agent_commit=git_meta.commit,
             agent_branch=git_meta.branch,
             agent_dirty=git_meta.dirty,
@@ -342,6 +344,7 @@ class JobManager:
             use_tunnel=source.use_tunnel,
             verify_tests=source.verify_tests,
             execution_backend=source.execution_backend,
+            agent_framework=source.agent_framework,
             model_name=source.model_name,
         )
 
@@ -611,6 +614,38 @@ class JobManager:
             ),
         )
 
+    @staticmethod
+    def _build_agent(
+        *,
+        manifest: JobManifest,
+        llm_client: LLMClientProtocol,
+        registry: object,
+        workspace_root: Path,
+        agent_cfg: AgentConfig,
+        composite_sink: CompositeTraceSink,
+        prompt_builder: object | None = None,
+    ) -> object:
+        """Instantiate either ``LangChainReactAgent`` or zero-framework ``ReactAgent``."""
+        if manifest.agent_framework == "langchain":
+            from src.agent.langchain import LangChainReactAgent
+
+            return LangChainReactAgent(
+                llm_client=llm_client,
+                registry=registry,  # type: ignore[arg-type]
+                workspace_root=workspace_root,
+                config=agent_cfg,
+                prompt_builder=prompt_builder,  # type: ignore[arg-type]
+                trace_sink=composite_sink,
+            )
+        return ReactAgent(
+            llm_client=llm_client,
+            registry=registry,  # type: ignore[arg-type]
+            workspace_root=workspace_root,
+            config=agent_cfg,
+            prompt_builder=prompt_builder,  # type: ignore[arg-type]
+            trace_sink=composite_sink,
+        )
+
     def _run_local_workspace_task(
         self,
         *,
@@ -631,12 +666,13 @@ class JobManager:
             raise ValueError("problem_statement is required for custom workspace tasks.")
 
         registry = create_default_registry(workspace, shell_timeout_s=manifest.shell_timeout_s)
-        agent = ReactAgent(
+        agent = self._build_agent(
+            manifest=manifest,
             llm_client=llm_client,
             registry=registry,
             workspace_root=workspace,
-            config=agent_cfg,
-            trace_sink=composite_sink,
+            agent_cfg=agent_cfg,
+            composite_sink=composite_sink,
         )
         state = agent.run(
             task_rec.problem_statement,
@@ -689,13 +725,14 @@ class JobManager:
                 env_snapshot=env_snapshot,
                 config=agent_cfg.prompt,
             )
-            agent = ReactAgent(
+            agent = self._build_agent(
+                manifest=manifest,
                 llm_client=llm_client,
                 registry=registry,
                 workspace_root=Path("/workspace"),
-                config=agent_cfg,
+                agent_cfg=agent_cfg,
                 prompt_builder=prompt_builder,
-                trace_sink=composite_sink,
+                composite_sink=composite_sink,
             )
             state = agent.run(
                 eval_task.problem_statement,
@@ -769,12 +806,13 @@ class JobManager:
                 workspace,
                 shell_timeout_s=manifest.shell_timeout_s,
             )
-            agent = ReactAgent(
+            agent = self._build_agent(
+                manifest=manifest,
                 llm_client=llm_client,
                 registry=registry,
                 workspace_root=workspace,
-                config=agent_cfg,
-                trace_sink=composite_sink,
+                agent_cfg=agent_cfg,
+                composite_sink=composite_sink,
             )
             state = agent.run(
                 eval_task.problem_statement,

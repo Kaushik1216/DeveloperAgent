@@ -38,6 +38,7 @@ export interface CreateJobPayload {
   verify_tests: boolean;
   execution_target?: "local" | "remote";
   execution_backend?: "docker" | "venv";
+  agent_framework?: "zero_framework" | "langchain";
   git_ref?: string;
   model_name?: string;
   auto_sync_traces?: boolean;
@@ -163,6 +164,7 @@ export interface JobManifest {
   verify_tests: boolean;
   execution_target?: "local" | "remote" | string;
   execution_backend?: "docker" | "venv" | string;
+  agent_framework?: "zero_framework" | "langchain" | string;
   agent_commit?: string;
   agent_branch?: string;
   agent_dirty?: boolean | null;

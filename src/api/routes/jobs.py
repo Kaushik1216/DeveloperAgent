@@ -62,6 +62,7 @@ def create_job(
                 extra_system_instructions=body.extra_system_instructions,
                 verify_tests=body.verify_tests,
                 execution_backend=body.execution_backend,
+                agent_framework=body.agent_framework,
                 git_ref=body.git_ref,
                 model_name=body.model_name,
                 auto_sync_traces=body.auto_sync_traces,
@@ -88,6 +89,7 @@ def create_job(
         use_tunnel=body.use_tunnel,
         verify_tests=body.verify_tests,
         execution_backend=body.execution_backend,
+        agent_framework=body.agent_framework,
         model_name=body.model_name,
     )
     return manifest.to_dict()
@@ -272,6 +274,7 @@ def rerun_job(
                 extra_system_instructions=source.extra_system_instructions,
                 verify_tests=source.verify_tests,
                 execution_backend=source.execution_backend,
+                agent_framework=source.agent_framework,
                 git_ref=source.requested_git_ref or "main",
                 model_name=source.model_name,
                 auto_sync_traces=source.auto_sync_traces,

@@ -76,6 +76,9 @@ export const TaskLauncherView: React.FC<TaskLauncherViewProps> = ({
   const [selectedModelName, setSelectedModelName] = useState<string>("");
   const [executionTarget, setExecutionTarget] = useState<"local" | "remote">("local");
   const [executionBackend, setExecutionBackend] = useState<"docker" | "venv">("docker");
+  const [agentFramework, setAgentFramework] = useState<"zero_framework" | "langchain">(
+    "zero_framework"
+  );
   const [gitRefMode, setGitRefMode] = useState<"main" | "custom">("main");
   const [customGitRef, setCustomGitRef] = useState<string>("");
   const [autoSyncTraces, setAutoSyncTraces] = useState<boolean>(true);
@@ -230,6 +233,7 @@ export const TaskLauncherView: React.FC<TaskLauncherViewProps> = ({
         verify_tests: verifyTests,
         execution_target: executionTarget,
         execution_backend: executionBackend,
+        agent_framework: agentFramework,
         git_ref: resolvedGitRef,
         model_name: selectedModelName.trim(),
         auto_sync_traces: executionTarget === "remote" ? autoSyncTraces : false,
@@ -559,6 +563,36 @@ export const TaskLauncherView: React.FC<TaskLauncherViewProps> = ({
                   >
                     Remote Server (SSH)
                   </button>
+                </div>
+              </div>
+
+              <div>
+                <label className="field-label">
+                  Agent Framework{" "}
+                  <span className="mono" style={{ color: "var(--accent)", fontWeight: 500 }}>
+                    ({agentFramework === "langchain" ? "src/agent/langchain" : "src/agent/zero_framework"})
+                  </span>
+                </label>
+                <div className="row-gap" style={{ flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className={`pill-btn ${agentFramework === "zero_framework" ? "active" : ""}`}
+                    onClick={() => setAgentFramework("zero_framework")}
+                  >
+                    Zero-Framework (Pure Python)
+                  </button>
+                  <button
+                    type="button"
+                    className={`pill-btn ${agentFramework === "langchain" ? "active" : ""}`}
+                    onClick={() => setAgentFramework("langchain")}
+                  >
+                    LangChain + LangGraph
+                  </button>
+                </div>
+                <div style={{ fontSize: "0.73rem", color: "var(--text-muted)", marginTop: "0.28rem" }}>
+                  {agentFramework === "langchain"
+                    ? "Runs LangChainReactAgent on a compiled LangGraph StateGraph with LangChain BaseTool & BaseChatModel adapters."
+                    : "Runs the pure-Python ReactAgent loop with zero external agent framework dependencies."}
                 </div>
               </div>
 

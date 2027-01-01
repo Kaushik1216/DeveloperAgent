@@ -89,6 +89,10 @@ class CreateJobRequest(BaseModel):
         default="docker",
         description="Sandbox backend: 'docker' (isolated containers) or 'venv' (shared host Python env + git diff verify).",
     )
+    agent_framework: Literal["zero_framework", "langchain"] = Field(
+        default="zero_framework",
+        description="Agent runtime: 'zero_framework' (pure Python) or 'langchain' (LangChain + LangGraph).",
+    )
     git_ref: str = Field(
         default="main",
         max_length=128,
