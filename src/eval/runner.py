@@ -36,11 +36,13 @@ class DefaultAgentFactory:
         llm_client: LLMClientProtocol,
         agent_config: AgentConfig | None = None,
         shell_timeout_s: int = 30,
+        framework: str = "zero_framework",
     ) -> None:
-        """Store shared LLM client and per-task agent bounds for factory construction."""
+        """Store shared LLM client, per-task agent bounds, and agent framework choice."""
         self.llm_client = llm_client
         self.agent_config = agent_config if agent_config is not None else AgentConfig()
         self.shell_timeout_s = shell_timeout_s
+        self.framework = framework
 
     def build_agent(
         self,
@@ -49,7 +51,7 @@ class DefaultAgentFactory:
         docker_container: str | None = None,
         env_snapshot: EnvironmentSnapshot | None = None,
     ) -> ReactAgent:
-        """Instantiate a fresh ReactAgent and sandboxed ToolRegistry bound to ``workspace`` or Docker."""
+        """Instantiate a fresh zero-framework or LangChain agent bound to ``workspace`` or Docker."""
         registry = create_default_registry(
             workspace,
             shell_timeout_s=self.shell_timeout_s,
@@ -64,6 +66,16 @@ class DefaultAgentFactory:
             if env_snapshot is not None
             else None
         )
+        if self.framework == "langchain":
+            from src.agent.langchain import LangChainReactAgent
+
+            return LangChainReactAgent(  # type: ignore[return-value]
+                llm_client=self.llm_client,
+                registry=registry,
+                workspace_root=workspace,
+                config=self.agent_config,
+                prompt_builder=prompt_builder,
+            )
         return ReactAgent(
             llm_client=self.llm_client,
             registry=registry,

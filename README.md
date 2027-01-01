@@ -1,12 +1,10 @@
 # Developer Agent
 
-> **Note — LangChain Implementation:** This `main` branch contains the zero-framework, pure-Python implementation. For the complete agent implementation built on the **LangChain** framework, switch to the [`langchain`](https://github.com/Kaushik1216/DeveloperAgent/tree/langchain) branch of this repository:
->
-> ```bash
-> git checkout langchain
-> ```
+> **Two Agent Implementations on `main`:** Both agent architectures now live side by side inside `src/agent/`:
+> - **`src/agent/zero_framework/`** — pure-Python, zero-framework ReAct agent (default, no LangChain required at runtime)
+> - **`src/agent/langchain/`** — complete **LangChain + LangGraph** ReAct agent with full feature parity (also preserved as a standalone [`langchain`](https://github.com/Kaushik1216/DeveloperAgent/tree/langchain) branch)
 
-Zero-framework, low-level software engineering agent built in pure Python (`httpx` + `fastapi` + `uvicorn` + stdlib), paired with a React 19 + TypeScript + Vite web portal. Structured around an acyclic Low-Level Design (LLD) DAG and strict SOLID protocol boundaries.
+Software engineering agent supporting both a zero-framework pure-Python runtime and a **LangChain + LangGraph** (`StateGraph`) runtime, paired with a React 19 + TypeScript + Vite web portal. Structured around an acyclic Low-Level Design (LLD) DAG and strict SOLID protocol boundaries.
 
 ## Architecture & LLD Principles
 
@@ -54,7 +52,9 @@ src/tools/   ──►  src/memory/  ──►  src/prompt/  ──►  src/agen
 | `src/tools/` | `WorkspaceSandbox`, `ToolRegistry`, `formatting.py`, `factory.py`, 6 local + 6 Docker tools (`list_dir`, `search_code`, `read_file`, `edit_file`, `write_file`, `run_shell`) |
 | `src/memory/` | Three-tier `MemoryManager`, `PinnedFacts`, `ObservationTruncator` (260L / 24 KB), `TrajectoryStore` |
 | `src/prompt/` | KV-cache-stable `PromptBuilder`, `ToolSchemaSerializer`, BFS `EnvironmentSnapshotBuilder`, `CharHeuristicTokenEstimator` (1.18×) |
-| `src/agent/` | `ReactAgent`, `AgentState` (incl. `CANCELLED`), dual-mode `ActionParser`, `LoopDetector`, Verification Gate, baseline/post full-suite hooks, CLI (`python -m src.agent`) |
+| `src/agent/` | Shared `config.py` (`AgentConfig`, `LLMClientProtocol`), `state.py`, `guard.py`, `parser.py`, `verification.py`, backwards-compat `loop.py`, and CLI (`python -m src.agent --framework zero_framework\|langchain`) |
+| `src/agent/zero_framework/` | Pure-Python, zero-framework ReAct agent (`ReactAgent` / `ZeroFrameworkReactAgent`) |
+| `src/agent/langchain/` | LangChain + LangGraph `StateGraph` agent (`LangChainReactAgent`), `LLMClientChatModel`, `ChatOpenAI` factory, `DeveloperLangChainTool` wrappers, `LangChainPromptAdapter`, and `StepMetricsCallbackHandler` |
 | `src/eval/` | `load_tasks`, `TaskWorkspaceManager`, `DockerSandboxManager`, `EvalRunner`, `EvalReporter`, CLI (`python -m src.eval`) |
 | `src/observability/` | `StepTraceEvent` sub-models, `StepTraceSink`, `DiskStepTraceSink`, `LiveEventBus`, `EventBusStepSink`, `CompositeTraceSink` |
 | `src/jobs/` | `TaskCatalogService` (mtime-cached), `JobDiskStore` + Windows-safe `atomic_write_text`, async `JobManager` (Mode A/B, cancel, rerun) |
