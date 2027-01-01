@@ -65,6 +65,18 @@ class CreateJobRequest(BaseModel):
         le=300,
         description="Default timeout in seconds for run_shell tool commands.",
     )
+    max_verification_nudges: int = Field(
+        default=3,
+        ge=0,
+        le=20,
+        description="Maximum times the Verification Gate blocks premature completion before allowing finish.",
+    )
+    verification_gate_min_remaining_steps: int = Field(
+        default=1,
+        ge=0,
+        le=20,
+        description="Allow Verification Gate bypass when remaining steps <= this threshold.",
+    )
     extra_system_instructions: str = Field(
         default="",
         max_length=4000,

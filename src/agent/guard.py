@@ -105,17 +105,20 @@ class LoopDetector:
                 ),
             )
 
-        # Halt as STALLED once total repeats in the sliding window hit window_repeat_stall_threshold.
+        # Emit a strong nudge (instead of hard-stalling) once total repeats in the sliding window
+        # reach window_repeat_stall_threshold so the model can still recover and pivot strategy.
         recent_window = history_hashes[-self.config.window_size :]
         window_count = sum(1 for h in recent_window if h == action_hash)
         if window_count >= self.config.window_repeat_stall_threshold:
             return LoopCheckResult(
-                decision=LoopDecision.STALL,
+                decision=LoopDecision.NUDGE,
                 action_hash=action_hash,
                 consecutive_repeats=consecutive,
                 message=(
-                    f"Agent stalled: repeated identical call '{tool_name}' {window_count} times "
-                    f"within the last {len(recent_window)} actions without workspace edits."
+                    f"[Loop Guard Warning: You have repeated identical call '{tool_name}' {window_count} times "
+                    f"within the last {len(recent_window)} actions without workspace edits. "
+                    "Stop repeating this call—apply your edit with edit_file/write_file, inspect a different "
+                    "file or symbol, or run tests to make progress.]"
                 ),
             )
 

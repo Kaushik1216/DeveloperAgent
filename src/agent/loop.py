@@ -54,6 +54,7 @@ class AgentConfig:
     parallel_read_tools: bool = True
     require_verification_before_finish: bool = False
     max_verification_nudges: int = 3
+    verification_gate_min_remaining_steps: int = 1
     run_baseline_before_loop: bool = False
     run_full_test_suite_on_finish: bool = False
     max_full_suite_retries: int = 3
@@ -1019,9 +1020,9 @@ class ReactAgent:
         """Return a corrective feedback message if the agent tries to conclude unverified."""
         if not self.config.require_verification_before_finish:
             return None
-        if self._verification_nudges_used >= self.config.max_verification_nudges:
+        if self._verification_nudges_used >= max(0, int(self.config.max_verification_nudges)):
             return None
-        if (state.max_steps - state.step_index) <= 1:
+        if (state.max_steps - state.step_index) <= max(0, int(self.config.verification_gate_min_remaining_steps)):
             return None
 
         issues: list[str] = []

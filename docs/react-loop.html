@@ -162,7 +162,8 @@
             <tr><td><code>max_tool_calls_per_step</code></td><td><code>8</code></td><td>Maximum tool calls executed from a single LLM turn. Overflow calls receive matched <code>ERROR: Skipped...</code> observations so every <code>tool_call_id</code> remains paired.</td></tr>
             <tr><td><code>parallel_read_tools</code></td><td><code>True</code></td><td>When <code>True</code> and all guarded calls in a batch have <code>is_read_only=True</code> and <code>is_mutating=False</code>, dispatches via <code>ThreadPoolExecutor</code>.</td></tr>
             <tr><td><code>require_verification_before_finish</code></td><td><code>False</code><br><span class="small-note">(Jobs: <code>True</code>)</span></td><td>Enables the Verification Gate requiring passing <strong>pre-existing</strong> repo tests after the last edit and zero leftover root scratch scripts.</td></tr>
-            <tr><td><code>max_verification_nudges</code></td><td><code>3</code></td><td>Maximum times the Verification Gate can bounce back a premature final answer before allowing completion.</td></tr>
+            <tr><td><code>max_verification_nudges</code></td><td><code>3</code></td><td>Maximum times the Verification Gate can bounce back a premature final answer before allowing completion. Configurable per job in the portal (0–20).</td></tr>
+            <tr><td><code>verification_gate_min_remaining_steps</code></td><td><code>1</code></td><td>Bypasses the Verification Gate when <code>max_steps - step_index &lt;= N</code> so the agent can wrap up near its step budget. Configurable per job in the portal (0–20).</td></tr>
             <tr><td><code>run_baseline_before_loop</code></td><td><code>False</code><br><span class="small-note">(Jobs: <code>True</code>)</span></td><td>Executes the full repo pytest suite once before turn 1, persists <code>baseline_tests.json</code>, and pins summary in Tier 1 notes.</td></tr>
             <tr><td><code>run_full_test_suite_on_finish</code></td><td><code>False</code><br><span class="small-note">(Jobs: <code>True</code>)</span></td><td>Executes the full repo test suite on task completion (after edits), diffs against baseline, and bounces new regressions back to the agent.</td></tr>
             <tr><td><code>max_full_suite_retries</code></td><td><code>3</code></td><td>Maximum self-correction retries triggered by the full-repo regression suite hook.</td></tr>
@@ -281,7 +282,7 @@
           <tbody>
             <tr><td>Consecutive identical calls</td><td><code>repeat_stall_threshold = 4</code></td><td><span class="tag tag-red">STALL</span></td><td>Trailing run of identical hashes.</td></tr>
             <tr><td>2-step alternating cycle (A, B, A, B, A, B)</td><td><code>cycle_stall_repeats = 3</code> (6 trailing entries)</td><td><span class="tag tag-red">STALL</span></td><td>Requires <code>a != b</code>; catches ping-pong loops.</td></tr>
-            <tr><td>Sliding-window repeat stall</td><td><code>5</code> in last <code>16</code> calls</td><td><span class="tag tag-red">STALL</span></td><td>Catches non-consecutive repeated calls without edits.</td></tr>
+            <tr><td>Sliding-window repeat warning</td><td><code>5</code> in last <code>16</code> calls</td><td><span class="tag tag-amber">NUDGE</span></td><td>Catches non-consecutive repeated calls without edits and injects a strong warning nudge instead of stalling.</td></tr>
             <tr><td>Consecutive identical nudge</td><td><code>repeat_nudge_threshold = 2</code></td><td><span class="tag tag-amber">NUDGE</span></td><td>Appends <code>[Loop Guard Notice: ...]</code> to the tool observation so the model pivots.</td></tr>
             <tr><td>Sliding-window repeat nudge</td><td><code>3</code> in last <code>16</code> calls</td><td><span class="tag tag-amber">NUDGE</span></td><td>Suppressed during an active 2-step prefix (<code>A-B-A-B-A</code>) so cycle detection stays clean.</td></tr>
           </tbody>
@@ -312,7 +313,7 @@
       <p>
         When <code>require_verification_before_finish=True</code>, attempting to emit a <code>FINAL_ANSWER</code> runs
         <code>_check_verification_gate(state)</code>. It stays silent if <code>_verification_nudges_used &gt;= max_verification_nudges</code>
-        or if only 1 step remains (<code>max_steps - step_index &lt;= 1</code>). Otherwise, it blocks completion and
+        or if remaining steps drop to or below <code>verification_gate_min_remaining_steps</code> (<code>max_steps - step_index &lt;= N</code>, default <code>1</code>). Otherwise, it blocks completion and
         injects a corrective feedback turn when any of these conditions hold:
       </p>
       <ul>

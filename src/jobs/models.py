@@ -131,6 +131,8 @@ class JobManifest:
     temperature: float | None = None
     enable_thinking: bool | None = None
     shell_timeout_s: int = 30
+    max_verification_nudges: int = 3
+    verification_gate_min_remaining_steps: int = 1
     extra_system_instructions: str = ""
     use_tunnel: bool = False
     verify_tests: bool = True
@@ -171,6 +173,8 @@ class JobManifest:
             "temperature": self.temperature,
             "enable_thinking": self.enable_thinking,
             "shell_timeout_s": self.shell_timeout_s,
+            "max_verification_nudges": self.max_verification_nudges,
+            "verification_gate_min_remaining_steps": self.verification_gate_min_remaining_steps,
             "extra_system_instructions": self.extra_system_instructions,
             "use_tunnel": self.use_tunnel,
             "verify_tests": self.verify_tests,
@@ -227,6 +231,10 @@ class JobManifest:
                 else None
             ),
             shell_timeout_s=int(data.get("shell_timeout_s", 30)),
+            max_verification_nudges=int(data.get("max_verification_nudges", 3)),
+            verification_gate_min_remaining_steps=int(
+                data.get("verification_gate_min_remaining_steps", 1)
+            ),
             extra_system_instructions=str(data.get("extra_system_instructions") or ""),
             use_tunnel=bool(data.get("use_tunnel", False)),
             verify_tests=bool(data.get("verify_tests", True)),

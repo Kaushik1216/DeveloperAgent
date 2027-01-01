@@ -398,6 +398,8 @@ class RemoteJobService:
         temperature: float | None = None,
         enable_thinking: bool | None = None,
         shell_timeout_s: int = 30,
+        max_verification_nudges: int = 3,
+        verification_gate_min_remaining_steps: int = 1,
         extra_system_instructions: str = "",
         verify_tests: bool = True,
         execution_backend: str = "venv",
@@ -458,6 +460,10 @@ class RemoteJobService:
             temperature=temperature,
             enable_thinking=enable_thinking,
             shell_timeout_s=shell_timeout_s,
+            max_verification_nudges=max(0, min(int(max_verification_nudges), 20)),
+            verification_gate_min_remaining_steps=max(
+                0, min(int(verification_gate_min_remaining_steps), 20)
+            ),
             extra_system_instructions=extra_system_instructions,
             use_tunnel=False,
             verify_tests=verify_tests,

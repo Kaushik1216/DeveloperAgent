@@ -187,7 +187,7 @@
         Every job launched through the portal runs with strict quality gates enabled automatically:
       </p>
       <ul>
-        <li><code>require_verification_before_finish = True</code> (<code>max_verification_nudges = 3</code>)</li>
+        <li><code>require_verification_before_finish = True</code> (<code>max_verification_nudges</code> default <code>3</code>, <code>verification_gate_min_remaining_steps</code> default <code>1</code>; both configurable per job in Advanced Options)</li>
         <li><code>run_baseline_before_loop = True</code></li>
         <li><code>run_full_test_suite_on_finish = True</code> (<code>max_full_suite_retries = 3</code>, <code>full_test_timeout_s = 120</code>)</li>
         <li><code>test_artifacts_dir = tdir</code> (writes <code>baseline_tests.json</code> and <code>post_tests.json</code> inside each task folder)</li>

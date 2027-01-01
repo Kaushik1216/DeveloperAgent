@@ -246,6 +246,8 @@ def test_fastapi_tasks_jobs_steps_and_llm_endpoints(tmp_path: Path, monkeypatch:
                 "parallel_read_tools": False,
                 "max_context_tokens": 131072,
                 "max_output_tokens": 8192,
+                "max_verification_nudges": 5,
+                "verification_gate_min_remaining_steps": 2,
                 "use_tunnel": False,
                 "verify_tests": False,
                 "tasks": [
@@ -282,6 +284,8 @@ def test_fastapi_tasks_jobs_steps_and_llm_endpoints(tmp_path: Path, monkeypatch:
         assert detail["parallel_read_tools"] is False
         assert detail["max_context_tokens"] == 131072
         assert detail["max_output_tokens"] == 8192
+        assert detail["max_verification_nudges"] == 5
+        assert detail["verification_gate_min_remaining_steps"] == 2
         assert detail["tasks"][0]["steps_count"] == 2
         assert (tmp_path / "jobs" / job_id / "job.json").is_file()
         assert (tmp_path / "jobs" / job_id / task_folder / "task.json").is_file()

@@ -68,6 +68,8 @@ export const TaskLauncherView: React.FC<TaskLauncherViewProps> = ({
   const [temperatureOverride, setTemperatureOverride] = useState<string>("");
   const [thinkingOverride, setThinkingOverride] = useState<"default" | "true" | "false">("default");
   const [shellTimeoutS, setShellTimeoutS] = useState<number>(30);
+  const [maxVerificationNudges, setMaxVerificationNudges] = useState<number>(3);
+  const [verificationGateMinRemaining, setVerificationGateMinRemaining] = useState<number>(1);
   const [extraInstructions, setExtraInstructions] = useState<string>("");
   const [envConfig, setEnvConfig] = useState<LLMConfigDTO | null>(null);
   const [modelPresets, setModelPresets] = useState<RemoteModelPreset[]>([]);
@@ -221,6 +223,8 @@ export const TaskLauncherView: React.FC<TaskLauncherViewProps> = ({
         enable_thinking:
           thinkingOverride === "default" ? null : thinkingOverride === "true",
         shell_timeout_s: shellTimeoutS,
+        max_verification_nudges: maxVerificationNudges,
+        verification_gate_min_remaining_steps: verificationGateMinRemaining,
         extra_system_instructions: extraInstructions.trim(),
         use_tunnel: executionTarget === "remote" || llmMode === "openai_compatible" ? false : useTunnel,
         verify_tests: verifyTests,
@@ -882,7 +886,7 @@ export const TaskLauncherView: React.FC<TaskLauncherViewProps> = ({
                   className="pill-btn"
                   onClick={() => setShowAdvanced((v) => !v)}
                 >
-                  {showAdvanced ? "Hide Advanced Options ▲" : "Show Advanced Options (Temp, Timeout, Instructions) ▼"}
+                  {showAdvanced ? "Hide Advanced Options ▲" : "Show Advanced Options (Temp, Timeout, Verification Gate) ▼"}
                 </button>
                 {showAdvanced && (
                   <div className="glass-subcard" style={{ marginTop: "0.6rem", display: "flex", flexDirection: "column", gap: "0.65rem" }}>
@@ -910,6 +914,37 @@ export const TaskLauncherView: React.FC<TaskLauncherViewProps> = ({
                           value={shellTimeoutS}
                           onChange={(e) => setShellTimeoutS(Math.max(5, Math.min(300, Number(e.target.value) || 30)))}
                         />
+                      </div>
+                      <div>
+                        <label className="field-label">Max Verification Nudges</label>
+                        <input
+                          type="number"
+                          min={0}
+                          max={20}
+                          className="input-glass mono"
+                          value={maxVerificationNudges}
+                          onChange={(e) =>
+                            setMaxVerificationNudges(Math.max(0, Math.min(20, Number.isNaN(Number(e.target.value)) ? 3 : Number(e.target.value))))
+                          }
+                        />
+                      </div>
+                      <div>
+                        <label className="field-label">Gate Min Remaining Steps</label>
+                        <input
+                          type="number"
+                          min={0}
+                          max={20}
+                          className="input-glass mono"
+                          value={verificationGateMinRemaining}
+                          onChange={(e) =>
+                            setVerificationGateMinRemaining(
+                              Math.max(0, Math.min(20, Number.isNaN(Number(e.target.value)) ? 1 : Number(e.target.value)))
+                            )
+                          }
+                        />
+                        <div style={{ marginTop: "0.25rem", fontSize: "0.7rem", color: "var(--text-muted)" }}>
+                          Bypass gate when <code>max_steps - step_index &lt;= N</code>
+                        </div>
                       </div>
                       {llmMode === "remote_vllm" && (
                         <div>

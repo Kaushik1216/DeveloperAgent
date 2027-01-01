@@ -139,6 +139,8 @@ class JobManager:
         temperature: float | None = None,
         enable_thinking: bool | None = None,
         shell_timeout_s: int = 30,
+        max_verification_nudges: int = 3,
+        verification_gate_min_remaining_steps: int = 1,
         extra_system_instructions: str = "",
         use_tunnel: bool = False,
         verify_tests: bool = True,
@@ -199,6 +201,10 @@ class JobManager:
             temperature=temperature,
             enable_thinking=enable_thinking,
             shell_timeout_s=shell_timeout_s,
+            max_verification_nudges=max(0, min(int(max_verification_nudges), 20)),
+            verification_gate_min_remaining_steps=max(
+                0, min(int(verification_gate_min_remaining_steps), 20)
+            ),
             extra_system_instructions=extra_system_instructions,
             use_tunnel=use_tunnel,
             verify_tests=verify_tests,
@@ -266,6 +272,8 @@ class JobManager:
             temperature=source.temperature,
             enable_thinking=source.enable_thinking,
             shell_timeout_s=source.shell_timeout_s,
+            max_verification_nudges=source.max_verification_nudges,
+            verification_gate_min_remaining_steps=source.verification_gate_min_remaining_steps,
             extra_system_instructions=source.extra_system_instructions,
             use_tunnel=source.use_tunnel,
             verify_tests=source.verify_tests,
@@ -443,7 +451,10 @@ class JobManager:
             max_tool_calls_per_step=max(1, min(int(manifest.max_tool_calls_per_step), 16)),
             parallel_read_tools=bool(manifest.parallel_read_tools),
             require_verification_before_finish=True,
-            max_verification_nudges=3,
+            max_verification_nudges=max(0, min(int(manifest.max_verification_nudges), 20)),
+            verification_gate_min_remaining_steps=max(
+                0, min(int(manifest.verification_gate_min_remaining_steps), 20)
+            ),
             run_baseline_before_loop=True,
             run_full_test_suite_on_finish=True,
             max_full_suite_retries=3,

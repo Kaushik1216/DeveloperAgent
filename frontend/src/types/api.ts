@@ -31,6 +31,8 @@ export interface CreateJobPayload {
   temperature?: number | null;
   enable_thinking?: boolean | null;
   shell_timeout_s?: number;
+  max_verification_nudges?: number;
+  verification_gate_min_remaining_steps?: number;
   extra_system_instructions?: string;
   use_tunnel: boolean;
   verify_tests: boolean;
@@ -154,6 +156,8 @@ export interface JobManifest {
   temperature?: number | null;
   enable_thinking?: boolean | null;
   shell_timeout_s?: number;
+  max_verification_nudges?: number;
+  verification_gate_min_remaining_steps?: number;
   extra_system_instructions?: string;
   use_tunnel: boolean;
   verify_tests: boolean;

@@ -146,8 +146,10 @@ def test_loop_detector_catches_non_consecutive_window_repeats() -> None:
     assert detector.check_and_record(hist, "list_dir", {"path": "tests"}).decision == LoopDecision.OK
     d_nudge = detector.check_and_record(hist, "read_file", {"path": "a.py"})
     assert d_nudge.decision == LoopDecision.NUDGE
-    d_stall = detector.check_and_record(hist, "read_file", {"path": "a.py"})
-    assert d_stall.decision == LoopDecision.STALL
+    d_warn = detector.check_and_record(hist, "read_file", {"path": "a.py"})
+    assert d_warn.decision == LoopDecision.NUDGE
+    assert "4 times" in d_warn.message
+    assert "Loop Guard Warning" in d_warn.message
 
 
 def test_react_agent_happy_path_inspect_edit_verify(tmp_path: Path) -> None:
@@ -697,3 +699,59 @@ def test_baseline_runs_before_loop_dumps_json_and_tracks_observability(tmp_path:
     assert state.test_observability["baseline"]["counts"]["passed"] == 1
     assert state.test_observability["post"]["counts"]["passed"] == 1
     assert state.test_observability["diff"]["fixed_count"] == 0
+
+
+def test_verification_gate_respects_custom_nudges_and_min_remaining_steps(tmp_path: Path) -> None:
+    (tmp_path / "app.py").write_text("X = 1\n", encoding="utf-8")
+
+    # 1) Custom max_verification_nudges=1 blocks once then allows finish on the second attempt.
+    actions_nudges = [
+        FakeResponse(
+            tool_calls=[
+                FakeToolCall("e1", "edit_file", "{}", {"path": "app.py", "old_str": "X = 1", "new_str": "X = 2"})
+            ]
+        ),
+        FakeResponse(content="First finish attempt"),
+        FakeResponse(content="Second finish attempt"),
+    ]
+    idx = 0
+
+    class NudgeLLM:
+        def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None) -> FakeResponse:
+            nonlocal idx
+            r = actions_nudges[min(idx, len(actions_nudges) - 1)]
+            idx += 1
+            return r
+
+    state = ReactAgent(
+        llm_client=NudgeLLM(),
+        registry=create_default_registry(tmp_path),
+        workspace_root=tmp_path,
+        config=AgentConfig(
+            max_steps=10,
+            require_verification_before_finish=True,
+            max_verification_nudges=1,
+            verification_gate_min_remaining_steps=0,
+        ),
+    ).run("Edit app.py")
+    assert state.status == AgentStatus.COMPLETED
+    gate_msgs = [s.observation for s in state.steps if "Verification Gate:" in (s.observation or "")]
+    assert len(gate_msgs) == 1
+
+    # 2) Custom verification_gate_min_remaining_steps=3 bypasses gate when max_steps - step_index <= 3.
+    (tmp_path / "app.py").write_text("X = 1\n", encoding="utf-8")
+    idx = 0
+    state_budget = ReactAgent(
+        llm_client=NudgeLLM(),
+        registry=create_default_registry(tmp_path),
+        workspace_root=tmp_path,
+        config=AgentConfig(
+            max_steps=5,
+            require_verification_before_finish=True,
+            max_verification_nudges=5,
+            verification_gate_min_remaining_steps=3,
+        ),
+    ).run("Edit app.py")
+    assert state_budget.status == AgentStatus.COMPLETED
+    gate_msgs_budget = [s.observation for s in state_budget.steps if "Verification Gate:" in (s.observation or "")]
+    assert len(gate_msgs_budget) == 0
