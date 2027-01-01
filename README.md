@@ -1,5 +1,11 @@
 # Developer Agent
 
+> **Note — LangChain Implementation:** This `main` branch contains the zero-framework, pure-Python implementation. For the complete agent implementation built on the **LangChain** framework, switch to the [`langchain`](https://github.com/Kaushik1216/DeveloperAgent/tree/langchain) branch of this repository:
+>
+> ```bash
+> git checkout langchain
+> ```
+
 Zero-framework, low-level software engineering agent built in pure Python (`httpx` + `fastapi` + `uvicorn` + stdlib), paired with a React 19 + TypeScript + Vite web portal. Structured around an acyclic Low-Level Design (LLD) DAG and strict SOLID protocol boundaries.
 
 ## Architecture & LLD Principles
