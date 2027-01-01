@@ -9,6 +9,7 @@ from typing import Any
 from .formatting import (
     build_edit_mismatch_hint,
     find_match_lines,
+    find_unique_blankline_insensitive_span,
     format_line_numbered_slice,
 )
 from .sandbox import WorkspaceSandbox
@@ -335,19 +336,29 @@ class EditFileTool(BaseTool):
         normalized_new = new_str.replace("\r\n", "\n")
 
         count = normalized_original.count(normalized_old)
-        # On zero matches, return nearest candidate lines so the model can re-read accurately.
+        match_mode = "exact"
+        fallback_span: tuple[int, int] | None = None
+        # When exact match misses, allow a safe unique blank-line/trailing-space fallback
+        # (indentation and every non-blank line must still match verbatim).
         if count == 0:
-            hint = self._build_mismatch_hint(normalized_original, normalized_old)
-            return ToolResult(
-                tool_name=self.spec.name,
-                success=False,
-                output="",
-                error=(
-                    f"old_str not found in '{rel}'. Make sure indentation, whitespace, and "
-                    f"context match the file exactly.{hint}"
-                ),
-                metadata={"path": rel, "match_count": 0},
+            fallback_span = find_unique_blankline_insensitive_span(
+                normalized_original, normalized_old
             )
+            if fallback_span is not None:
+                count = 1
+                match_mode = "blankline_insensitive"
+            else:
+                hint = self._build_mismatch_hint(normalized_original, normalized_old)
+                return ToolResult(
+                    tool_name=self.spec.name,
+                    success=False,
+                    output="",
+                    error=(
+                        f"old_str not found in '{rel}'. Make sure indentation, whitespace, and "
+                        f"context match the file exactly.{hint}"
+                    ),
+                    metadata={"path": rel, "match_count": 0},
+                )
 
         # On ambiguous matches, report line numbers so the model adds surrounding context.
         if count > 1:
@@ -364,7 +375,15 @@ class EditFileTool(BaseTool):
                 metadata={"path": rel, "match_count": count, "match_lines": line_nums},
             )
 
-        updated_normalized = normalized_original.replace(normalized_old, normalized_new, 1)
+        if fallback_span is not None:
+            start_char, end_char = fallback_span
+            updated_normalized = (
+                normalized_original[:start_char]
+                + normalized_new
+                + normalized_original[end_char:]
+            )
+        else:
+            updated_normalized = normalized_original.replace(normalized_old, normalized_new, 1)
         # Preserve original CRLF line endings if the file used them.
         final_text = updated_normalized.replace("\n", "\r\n") if uses_crlf else updated_normalized
         target.write_bytes(final_text.encode("utf-8"))
@@ -387,11 +406,22 @@ class EditFileTool(BaseTool):
                 ast.parse(updated_normalized, filename=rel)
             except SyntaxError as exc:
                 syntax_note = f"\nWARNING: SyntaxError in '{rel}' at line {exc.lineno}: {exc.msg}. Fix it immediately."
+        mode_note = (
+            " (matched ignoring blank-line/trailing-space differences)"
+            if match_mode != "exact"
+            else ""
+        )
         return ToolResult(
             tool_name=self.spec.name,
             success=True,
-            output=f"Edited '{rel}'.\n{diff_text}{syntax_note}",
-            metadata={"path": rel, "match_count": 1, "modified": True, "syntax_error": bool(syntax_note)},
+            output=f"Edited '{rel}'{mode_note}.\n{diff_text}{syntax_note}",
+            metadata={
+                "path": rel,
+                "match_count": 1,
+                "match_mode": match_mode,
+                "modified": True,
+                "syntax_error": bool(syntax_note),
+            },
         )
 
     @staticmethod

@@ -146,6 +146,7 @@ class TaskWorkspaceManager:
         snapshots_dir: str | Path,
         *,
         test_command: str | None = None,
+        python_executable: str | None = None,
         test_timeout_s: int = 120,
         use_docker: bool = False,
         docker_config: DockerConfig | None = None,
@@ -154,8 +155,9 @@ class TaskWorkspaceManager:
         """Configure snapshot root, verification command, test timeout, and optional Docker sandbox."""
         self.snapshots_dir = Path(snapshots_dir).resolve()
         self._has_custom_test_command = test_command is not None
+        py_exe = (python_executable or "").strip() or sys.executable
         self.test_command = test_command or (
-            "python3 -m pytest" if use_docker else f'"{sys.executable}" -m pytest'
+            "python3 -m pytest" if use_docker else f'"{py_exe}" -m pytest'
         )
         self.test_timeout_s = test_timeout_s
         self.use_docker = use_docker

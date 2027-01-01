@@ -39,20 +39,70 @@ def find_match_lines(text: str, needle: str) -> list[int]:
     return lines
 
 
-def build_edit_mismatch_hint(text: str, needle: str) -> str:
-    """Suggest line numbers matching the first non-empty line of a failed ``old_str``."""
+def find_unique_blankline_insensitive_span(
+    text: str,
+    needle: str,
+) -> tuple[int, int] | None:
+    """Locate a unique char span matching ``needle`` ignoring blank lines & trailing spaces.
+
+    Requires at least 2 non-blank lines and preserves exact leading indentation and code
+    tokens so it never silently rewrites mismatched logic or wrong-indent blocks.
+    Returns ``None`` when there are 0 matches or >1 ambiguous matches.
+    """
+    needle_non_blank = [ln.rstrip() for ln in needle.splitlines() if ln.strip()]
+    if len(needle_non_blank) < 2:
+        return None
+
+    orig_lines = text.splitlines(keepends=True)
+    # Build character start offsets and stripped non-blank index.
+    offsets: list[int] = []
+    pos = 0
+    non_blank_entries: list[tuple[int, str]] = []
+    for idx, raw_ln in enumerate(orig_lines):
+        offsets.append(pos)
+        pos += len(raw_ln)
+        stripped_right = raw_ln.rstrip("\r\n").rstrip()
+        if stripped_right.strip():
+            non_blank_entries.append((idx, stripped_right))
+
+    m = len(needle_non_blank)
+    matches: list[tuple[int, int]] = []
+    for i in range(len(non_blank_entries) - m + 1):
+        if all(non_blank_entries[i + j][1] == needle_non_blank[j] for j in range(m)):
+            start_line_idx = non_blank_entries[i][0]
+            end_line_idx = non_blank_entries[i + m - 1][0]
+            start_char = offsets[start_line_idx]
+            end_char = offsets[end_line_idx] + len(orig_lines[end_line_idx])
+            if not needle.endswith("\n") and orig_lines[end_line_idx].endswith("\n"):
+                end_char -= 1
+            matches.append((start_char, end_char))
+            if len(matches) > 1:
+                return None
+
+    return matches[0] if len(matches) == 1 else None
+
+
+def build_edit_mismatch_hint(text: str, needle: str, *, max_snippet_lines: int = 12) -> str:
+    """Suggest line numbers and an exact line-numbered snippet near a failed ``old_str``."""
     first_non_empty = next((ln.strip() for ln in needle.splitlines() if ln.strip()), "")
     if not first_non_empty:
         return ""
+    file_lines = text.splitlines()
     candidate_lines = [
         i + 1
-        for i, line in enumerate(text.splitlines())
+        for i, line in enumerate(file_lines)
         if first_non_empty in line
     ]
-    if candidate_lines:
-        shown = ", ".join(str(n) for n in candidate_lines[:5])
-        return f" Hint: '{first_non_empty[:60]}' appears near line(s) {shown}; re-read those lines first."
-    return ""
+    if not candidate_lines:
+        return ""
+    shown = ", ".join(str(n) for n in candidate_lines[:5])
+    hint = f" Hint: '{first_non_empty[:60]}' appears near line(s) {shown}."
+    anchor = candidate_lines[0]
+    start = max(1, anchor - 1)
+    end = min(len(file_lines), start + max_snippet_lines - 1)
+    width = len(str(end))
+    snippet = "\n".join(f"{ln_no:>{width}}| {file_lines[ln_no - 1]}" for ln_no in range(start, end + 1))
+    return f"{hint}\nActual file lines {start}-{end}:\n{snippet}"
 
 
 def format_line_numbered_slice(

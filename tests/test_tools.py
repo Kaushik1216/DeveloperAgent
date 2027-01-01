@@ -279,3 +279,67 @@ def test_edit_file_warns_on_python_syntax_error(tmp_path: Path) -> None:
     assert res.metadata["syntax_error"] is True
     assert "WARNING: SyntaxError" in res.output
 
+
+def test_edit_file_blankline_fallback_and_line_numbered_mismatch_hint(tmp_path: Path) -> None:
+    target = tmp_path / "script.py"
+    target.write_text(
+        "def main():\n"
+        "    a = 1\n"
+        "\n"
+        "    b = 2\n"
+        "\n"
+        "    return a + b\n",
+        encoding="utf-8",
+    )
+    editor = EditFileTool(WorkspaceSandbox(tmp_path))
+
+    # Wrong indentation must NOT auto-match and MUST return actual file lines with numbers.
+    wrong_indent = editor.execute(
+        path="script.py",
+        old_str="    def main():\n        a = 1\n        return a + b",
+        new_str="    def main():\n        return 0",
+    )
+    assert not wrong_indent.success
+    assert "Actual file lines" in (wrong_indent.error or "")
+    assert "1| def main():" in (wrong_indent.error or "")
+
+    # Exact code & indentation ignoring blank lines MUST uniquely match (like task_1).
+    ok_nb = editor.execute(
+        path="script.py",
+        old_str="def main():\n    a = 1\n    b = 2\n    return a + b",
+        new_str="def main():\n    return 3",
+    )
+    assert ok_nb.success
+    assert ok_nb.metadata["match_mode"] == "blankline_insensitive"
+    assert target.read_text(encoding="utf-8") == "def main():\n    return 3\n"
+
+    # Ambiguous blank-line matches (0 exact, 2 blank-line-insensitive) must be rejected safely.
+    dup = tmp_path / "dup.py"
+    dup.write_text("x = 1\n\ny = 2\n\nx = 1\n\n\ny = 2\n", encoding="utf-8")
+    ambig = editor.execute(
+        path="dup.py",
+        old_str="x = 1\ny = 2",
+        new_str="z = 3",
+    )
+    assert not ambig.success
+
+
+def test_workspace_manager_python_executable_preserves_scoped_pytest(
+    tmp_path: Path,
+    monkeypatch: object,
+) -> None:
+    from src.eval.sandbox import TaskWorkspaceManager
+    from src.jobs.executor import JobManager
+    from src.jobs.models import JobManifest
+
+    mgr = TaskWorkspaceManager(tmp_path, use_docker=False, python_executable="/opt/sandbox/bin/python")
+    scoped = mgr._build_scoped_test_command("+++ b/tests/test_target.py\n")
+    assert "/opt/sandbox/bin/python" in scoped
+    assert '"tests/test_target.py"' in scoped
+
+    monkeypatch.setenv("REMOTE_SANDBOX_PYTHON", "/opt/sandbox/bin/python")  # type: ignore[attr-defined]
+    manifest = JobManifest(job_id="j1", name="n", execution_backend="venv")
+    cfg = JobManager()._build_agent_config(manifest, llm_client=object(), use_docker=False)  # type: ignore[arg-type]
+    assert "/opt/sandbox/bin/python" in (cfg.full_test_command or "")
+
+

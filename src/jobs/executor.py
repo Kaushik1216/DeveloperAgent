@@ -181,7 +181,7 @@ class JobManager:
             return TaskWorkspaceManager(
                 self.catalog.snapshots_dir,
                 use_docker=False,
-                test_command=f'"{sandbox_python}" -m pytest',
+                python_executable=sandbox_python,
             )
         return TaskWorkspaceManager(self.catalog.snapshots_dir, use_docker=use_docker)
 
@@ -584,11 +584,17 @@ class JobManager:
 
         import sys
 
+        sandbox_py = (
+            os.getenv("REMOTE_SANDBOX_PYTHON", "").strip()
+            if (not use_docker and manifest.execution_backend == "venv")
+            else ""
+        )
+        full_test_python = sandbox_py or sys.executable
         full_test_cmd = (
             'python3 -B -m pytest -q --tb=line --no-header --continue-on-collection-errors '
             '--ignore=tests/benchmarks -o addopts=""'
             if use_docker
-            else f'"{sys.executable}" -B -m pytest -q --tb=line --no-header --continue-on-collection-errors '
+            else f'"{full_test_python}" -B -m pytest -q --tb=line --no-header --continue-on-collection-errors '
             '--ignore=tests/benchmarks -o addopts=""'
         )
         return AgentConfig(

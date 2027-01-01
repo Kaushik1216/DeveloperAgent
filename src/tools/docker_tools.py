@@ -383,14 +383,52 @@ try:
     norm_old = req['old_str'].replace('\\r\\n', '\\n')
     norm_new = req['new_str'].replace('\\r\\n', '\\n')
     count = norm_orig.count(norm_old)
+    match_mode = 'exact'
+    fallback_span = None
+    if count == 0:
+        needle_nb = [ln.rstrip() for ln in norm_old.splitlines() if ln.strip()]
+        if len(needle_nb) >= 2:
+            orig_lines = norm_orig.splitlines(keepends=True)
+            offsets = []
+            pos_o = 0
+            nb_entries = []
+            for idx_o, raw_ln in enumerate(orig_lines):
+                offsets.append(pos_o)
+                pos_o += len(raw_ln)
+                sr = raw_ln.rstrip('\\r\\n').rstrip()
+                if sr.strip():
+                    nb_entries.append((idx_o, sr))
+            m_nb = len(needle_nb)
+            found_spans = []
+            for i_nb in range(len(nb_entries) - m_nb + 1):
+                if all(nb_entries[i_nb + j_nb][1] == needle_nb[j_nb] for j_nb in range(m_nb)):
+                    s_li = nb_entries[i_nb][0]
+                    e_li = nb_entries[i_nb + m_nb - 1][0]
+                    sc = offsets[s_li]
+                    ec = offsets[e_li] + len(orig_lines[e_li])
+                    if not norm_old.endswith('\\n') and orig_lines[e_li].endswith('\\n'):
+                        ec -= 1
+                    found_spans.append((sc, ec))
+                    if len(found_spans) > 1:
+                        break
+            if len(found_spans) == 1:
+                fallback_span = found_spans[0]
+                count = 1
+                match_mode = 'blankline_insensitive'
     if count == 0:
         first_non_empty = next((ln.strip() for ln in norm_old.splitlines() if ln.strip()), '')
         hint = ''
         if first_non_empty:
-            cands = [i + 1 for i, ln in enumerate(norm_orig.splitlines()) if first_non_empty in ln]
+            flines = norm_orig.splitlines()
+            cands = [i + 1 for i, ln in enumerate(flines) if first_non_empty in ln]
             if cands:
                 shown = ', '.join(str(n) for n in cands[:5])
-                hint = f" Hint: '{first_non_empty[:60]}' appears near line(s) {shown}; re-read those lines first."
+                anchor = cands[0]
+                st = max(1, anchor - 1)
+                en = min(len(flines), st + 11)
+                w = len(str(en))
+                snip = '\\n'.join(f"{ln_no:>{w}}| {flines[ln_no - 1]}" for ln_no in range(st, en + 1))
+                hint = f" Hint: '{first_non_empty[:60]}' appears near line(s) {shown}.\\nActual file lines {st}-{en}:\\n{snip}"
         emit(False, error=f"old_str not found in '{rel_p}'. Make sure indentation, whitespace, and context match the file exactly.{hint}", metadata={'path': rel_p, 'match_count': 0})
         sys.exit(0)
     if count > 1:
@@ -405,7 +443,11 @@ try:
         lines_str = ', '.join(str(n) for n in line_nums[:10])
         emit(False, error=f"old_str matched {count} times in '{rel_p}' (starting at lines: {lines_str}). Include more surrounding context lines so old_str matches uniquely.", metadata={'path': rel_p, 'match_count': count, 'match_lines': line_nums})
         sys.exit(0)
-    updated_norm = norm_orig.replace(norm_old, norm_new, 1)
+    if fallback_span is not None:
+        sc, ec = fallback_span
+        updated_norm = norm_orig[:sc] + norm_new + norm_orig[ec:]
+    else:
+        updated_norm = norm_orig.replace(norm_old, norm_new, 1)
     final_text = updated_norm.replace('\\n', '\\r\\n') if uses_crlf else updated_norm
     target.write_bytes(final_text.encode('utf-8'))
     diff = ''.join(difflib.unified_diff(
@@ -422,7 +464,8 @@ try:
             ast.parse(updated_norm, filename=rel_p)
         except SyntaxError as exc:
             syntax_note = f"\\nWARNING: SyntaxError in '{rel_p}' at line {exc.lineno}: {exc.msg}. Fix it immediately."
-    emit(True, output=f"Edited '{rel_p}'.\\n{diff}{syntax_note}", metadata={'path': rel_p, 'match_count': 1, 'modified': True, 'syntax_error': bool(syntax_note)})
+    mode_note = " (matched ignoring blank-line/trailing-space differences)" if match_mode != 'exact' else ''
+    emit(True, output=f"Edited '{rel_p}'{mode_note}.\\n{diff}{syntax_note}", metadata={'path': rel_p, 'match_count': 1, 'match_mode': match_mode, 'modified': True, 'syntax_error': bool(syntax_note)})
 except Exception as exc:
     emit(False, error=str(exc))
 """
