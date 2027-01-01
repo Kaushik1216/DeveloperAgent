@@ -172,6 +172,28 @@ def stop_job(
     return manifest.to_dict()
 
 
+@router.post("/{job_id}/resume")
+def resume_job(
+    job_id: str,
+    manager: JobManager = Depends(get_job_manager),
+    remote_svc: RemoteJobService = Depends(get_remote_job_service),
+) -> dict[str, object]:
+    """Resume and restart incomplete tasks in the exact same local or remote job folder."""
+    try:
+        existing = manager.store.load_job(job_id)
+        if existing is not None and existing.execution_target == "remote":
+            manifest = remote_svc.resume_remote_job(job_id)
+        else:
+            manifest = manager.resume_job(job_id)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if manifest is None:
+        raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+    return manifest.to_dict()
+
+
 @router.post("/{job_id}/sync")
 def sync_job_traces(
     job_id: str,

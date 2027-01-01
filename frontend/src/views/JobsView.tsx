@@ -17,7 +17,7 @@ interface JobsViewProps {
   onInspectTask: (jobId: string, taskFolder: string) => void;
 }
 
-type StatusFilter = "ALL" | "ACTIVE" | "COMPLETED" | "FAILED" | "CANCELLED";
+type StatusFilter = "ALL" | "ACTIVE" | "PAUSED" | "COMPLETED" | "FAILED" | "CANCELLED";
 type TargetFilter = "ALL" | "LOCAL" | "REMOTE";
 
 function shortCommit(sha?: string): string {
@@ -50,6 +50,13 @@ function formatDuration(startIso: string | null, endIso: string | null): string 
   const mins = Math.floor(sec / 60);
   const rem = sec % 60;
   return `${mins}m ${rem}s`;
+}
+
+function canResumeJob(job: JobManifest): boolean {
+  if (!["PAUSED", "CANCELLED", "FAILED", "PARTIAL_FAILED"].includes(job.status)) {
+    return false;
+  }
+  return job.tasks.some((t) => t.status !== "COMPLETED");
 }
 
 function summarizeJob(job: JobManifest) {
@@ -87,6 +94,7 @@ export const JobsView: React.FC<JobsViewProps> = ({
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("ALL");
   const [targetFilter, setTargetFilter] = useState<TargetFilter>("ALL");
   const [stoppingJobId, setStoppingJobId] = useState<string | null>(null);
+  const [resumingJobId, setResumingJobId] = useState<string | null>(null);
   const [rerunningJobId, setRerunningJobId] = useState<string | null>(null);
   const [deletingJobId, setDeletingJobId] = useState<string | null>(null);
   const [syncingJobId, setSyncingJobId] = useState<string | null>(null);
@@ -113,6 +121,7 @@ export const JobsView: React.FC<JobsViewProps> = ({
       if (statusFilter === "ACTIVE" && job.status !== "RUNNING" && job.status !== "QUEUED") {
         return false;
       }
+      if (statusFilter === "PAUSED" && job.status !== "PAUSED") return false;
       if (statusFilter === "COMPLETED" && job.status !== "COMPLETED") return false;
       if (
         statusFilter === "FAILED" &&
@@ -225,6 +234,25 @@ export const JobsView: React.FC<JobsViewProps> = ({
       setActionError(err instanceof Error ? err.message : String(err));
     } finally {
       setStoppingJobId(null);
+    }
+  };
+
+  const handleResumeJob = async (jobId: string) => {
+    setResumingJobId(jobId);
+    setActionError(null);
+    setActionNotice(null);
+    try {
+      const updated = await apiClient.resumeJob(jobId);
+      onJobUpdated(updated);
+      const incomplete = updated.tasks.filter((t) => t.status !== "COMPLETED").length;
+      setActionNotice(
+        `Resumed job ${jobId} in-place (${incomplete} incomplete task(s) queued; completed tasks kept).`
+      );
+      onRefresh();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setResumingJobId(null);
     }
   };
 
@@ -395,6 +423,17 @@ export const JobsView: React.FC<JobsViewProps> = ({
             <button type="button" className="btn" onClick={onRefresh}>
               Refresh
             </button>
+            {canResumeJob(detailJob) && (
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={resumingJobId === detailJob.job_id}
+                title="Resume and restart incomplete tasks in this exact same job"
+                onClick={() => void handleResumeJob(detailJob.job_id)}
+              >
+                {resumingJobId === detailJob.job_id ? "Resuming…" : "Resume Job"}
+              </button>
+            )}
             <button
               type="button"
               className="btn"
@@ -785,7 +824,7 @@ export const JobsView: React.FC<JobsViewProps> = ({
                 </button>
               ))}
               <span style={{ color: "var(--glass-border)" }}>|</span>
-              {(["ALL", "ACTIVE", "COMPLETED", "FAILED", "CANCELLED"] as StatusFilter[]).map((st) => (
+              {(["ALL", "ACTIVE", "PAUSED", "COMPLETED", "FAILED", "CANCELLED"] as StatusFilter[]).map((st) => (
                 <button
                   key={st}
                   type="button"
@@ -908,6 +947,17 @@ export const JobsView: React.FC<JobsViewProps> = ({
                       onClick={() => void handleStopJob(job.job_id)}
                     >
                       {stoppingJobId === job.job_id ? "Stopping…" : "Stop"}
+                    </button>
+                  )}
+                  {canResumeJob(job) && (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={resumingJobId === job.job_id}
+                      title="Resume and restart incomplete tasks inside this same job folder"
+                      onClick={() => void handleResumeJob(job.job_id)}
+                    >
+                      {resumingJobId === job.job_id ? "Resuming…" : "Resume"}
                     </button>
                   )}
                   <button

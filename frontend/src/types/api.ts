@@ -143,7 +143,7 @@ export interface TaskRunRecord {
 export interface JobManifest {
   job_id: string;
   name: string;
-  status: "QUEUED" | "RUNNING" | "COMPLETED" | "PARTIAL_FAILED" | "FAILED" | "CANCELLED";
+  status: "QUEUED" | "RUNNING" | "PAUSED" | "COMPLETED" | "PARTIAL_FAILED" | "FAILED" | "CANCELLED";
   created_at: string;
   started_at: string | null;
   finished_at: string | null;

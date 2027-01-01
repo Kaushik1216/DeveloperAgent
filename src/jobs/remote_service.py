@@ -1035,3 +1035,102 @@ class RemoteJobService:
         self.store.save_job(manifest)
         self.event_bus.publish(jid, "job_status", manifest.to_dict())
         return manifest
+
+    def resume_remote_job(self, job_id: str) -> JobManifest | None:
+        """Resume incomplete tasks of an existing remote job inside the same ``job_id`` folder."""
+        jid = _validate_job_id(job_id)
+        manifest = self.store.load_job(jid)
+        if manifest is None:
+            return None
+        if manifest.status in {JobStatus.QUEUED, JobStatus.RUNNING}:
+            raise RuntimeError(f"Job '{jid}' is already active ({manifest.status.value}).")
+
+        cfg = self._config_provider()
+        cfg_err = cfg.validate()
+        if cfg_err:
+            raise ValueError(cfg_err)
+
+        from .executor import reset_incomplete_tasks_for_resume
+
+        reset_count = reset_incomplete_tasks_for_resume(self.store, manifest)
+        if reset_count == 0:
+            raise ValueError(f"Job '{jid}' has no incomplete tasks to resume.")
+
+        manifest.status = JobStatus.QUEUED
+        manifest.finished_at = None
+        manifest.sync_status = "syncing"
+        manifest.sync_error = None
+        self.store.save_job(manifest)
+        self.event_bus.publish(jid, "job_status", manifest.to_dict())
+
+        thread = threading.Thread(
+            target=self._resume_remote_worker,
+            args=(jid, cfg),
+            name=f"devagent-remote-resume-{jid}",
+            daemon=True,
+        )
+        thread.start()
+        return manifest
+
+    def _resume_remote_worker(self, job_id: str, cfg: RemoteExecConfig) -> None:
+        """Clear stale remote ``.cancel`` file and relaunch ``remote_runner --resume``."""
+        manifest = self.store.load_job(job_id)
+        if manifest is None:
+            return
+        try:
+            remote_job_dir = f"{cfg.project_dir}/jobs/{job_id}"
+            proj_q = shlex.quote(cfg.project_dir)
+            py_q = shlex.quote(cfg.python_bin)
+            jid_q = shlex.quote(job_id)
+            jobs_root_q = shlex.quote(f"{cfg.project_dir}/jobs")
+            base_url = f"http://{cfg.vllm_host}:{cfg.vllm_port}/v1"
+            model_arg = f" --model {shlex.quote(manifest.model_name)}" if manifest.model_name else ""
+            backend_arg = f" --backend {shlex.quote(manifest.execution_backend)}"
+            sandbox_py_arg = (
+                f" --sandbox-python {shlex.quote(cfg.project_dir + '/.venv_sandbox/bin/python')}"
+                if manifest.execution_backend == "venv"
+                else ""
+            )
+            launch_cmd = (
+                "set -euo pipefail\n"
+                f"cd {proj_q}\n"
+                f"test -f {shlex.quote(remote_job_dir + '/job.json')}\n"
+                f"rm -f {shlex.quote(remote_job_dir + '/.cancel')}\n"
+                f"nohup {py_q} -m src.jobs.remote_runner --job-id {jid_q} --jobs-root {jobs_root_q}"
+                f" --base-url {shlex.quote(base_url)}{model_arg}{backend_arg}{sandbox_py_arg} --resume"
+                f" >> {shlex.quote(remote_job_dir + '/runner.log')} 2>&1 < /dev/null &\n"
+                "RPID=$!\n"
+                f"echo \"$RPID\" > {shlex.quote(remote_job_dir + '/remote.pid')}\n"
+                "echo \"__PID__=$RPID\"\n"
+            )
+            proc = self._run_ssh(cfg, launch_cmd, timeout_s=30.0)
+            out = self._decode(proc.stdout)
+            err = self._decode(proc.stderr)
+            if proc.returncode != 0:
+                raise RuntimeError(f"Failed to resume remote runner: {(err or out).strip()[:500]}")
+
+            rpid: int | None = None
+            for line in out.splitlines():
+                if line.startswith("__PID__="):
+                    try:
+                        rpid = int(line.split("=", 1)[1].strip())
+                    except ValueError:
+                        rpid = None
+
+            fresh = self.store.load_job(job_id) or manifest
+            fresh.status = JobStatus.RUNNING
+            fresh.remote_pid = rpid
+            fresh.sync_status = "synced"
+            fresh.sync_error = None
+            fresh.last_synced_at = datetime.now(timezone.utc).isoformat()
+            self.store.save_job(fresh)
+            self.event_bus.publish(job_id, "job_status", fresh.to_dict())
+        except Exception as exc:
+            logger.exception("Remote job resume failed for '%s'", job_id)
+            fresh = self.store.load_job(job_id) or manifest
+            fresh.status = JobStatus.PAUSED
+            fresh.sync_status = "error"
+            fresh.sync_error = str(exc)
+            fresh.finished_at = datetime.now(timezone.utc).isoformat()
+            self.store.save_job(fresh)
+            self.event_bus.publish(job_id, "job_status", fresh.to_dict())

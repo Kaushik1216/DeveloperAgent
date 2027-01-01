@@ -137,6 +137,18 @@ class JobDiskStore:
         atomic_write_text(target, normalized, newline="\n")
         return target
 
+    def clear_task_artifacts(self, job_id: str, task_folder: str) -> None:
+        """Remove stale trace/diff/test artifacts inside ``task_folder`` before a resumed run."""
+        tdir = self.task_dir(job_id, task_folder)
+        if not tdir.is_dir():
+            return
+        for pattern in ("step_*.json", "raw_trajectory.jsonl", "patch.diff", "baseline_tests.json", "post_tests.json"):
+            for fp in tdir.glob(pattern):
+                try:
+                    fp.unlink()
+                except OSError:
+                    pass
+
     def load_job(self, job_id: str) -> JobManifest | None:
         """Load ``JobManifest`` from disk, returning ``None`` if absent."""
         jfile = self.job_dir(job_id) / "job.json"

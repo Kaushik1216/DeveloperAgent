@@ -64,6 +64,12 @@ export const apiClient = {
     });
   },
 
+  resumeJob(jobId: string): Promise<JobManifest> {
+    return requestJson(`/api/jobs/${encodeURIComponent(jobId)}/resume`, {
+      method: "POST",
+    });
+  },
+
   rerunJob(jobId: string, failedOnly = false): Promise<JobManifest> {
     return requestJson(`/api/jobs/${encodeURIComponent(jobId)}/rerun`, {
       method: "POST",

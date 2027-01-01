@@ -52,6 +52,70 @@ def _default_client_factory() -> RemoteLLMClient:
     return RemoteLLMClient(LLMConfig.from_env())
 
 
+_LLM_UNAVAILABLE_MARKERS = (
+    "remotellmunavailableerror",
+    "tunnelerror",
+    "connecterror",
+    "readtimeout",
+    "connecttimeout",
+    "connection refused",
+    "connection reset",
+    "unreachable",
+    "health check failed",
+    "ssh tunnel",
+    "exhausted",
+    "failed to establish a new connection",
+    "name or service not known",
+    "llm call failed",
+)
+
+
+def is_llm_unavailable_reason(reason: str | None) -> bool:
+    """Return True when an error reason indicates the LLM endpoint/tunnel is unavailable.
+
+    Excludes context-overflow and parse-error failures so only connectivity/availability
+    issues auto-pause the job for later resume.
+    """
+    if not reason:
+        return False
+    low = reason.lower()
+    if "context overflow" in low or "context_overflow" in low or "after compaction" in low:
+        return False
+    if "parse error" in low or "parse_error" in low:
+        return False
+    return any(marker in low for marker in _LLM_UNAVAILABLE_MARKERS)
+
+
+def reset_incomplete_tasks_for_resume(
+    store: JobDiskStore,
+    manifest: JobManifest,
+) -> int:
+    """Reset non-COMPLETED tasks to PENDING and clear their stale artifacts in-place.
+
+    Leaves already-COMPLETED tasks and their trace files completely untouched.
+    Returns the number of tasks reset for execution.
+    """
+    reset_count = 0
+    for task_rec in manifest.tasks:
+        if task_rec.status == TaskRunStatus.COMPLETED:
+            continue
+        store.clear_task_artifacts(manifest.job_id, task_rec.task_folder)
+        task_rec.status = TaskRunStatus.PENDING
+        task_rec.agent_status = "PENDING"
+        task_rec.steps_count = 0
+        task_rec.token_totals = {}
+        task_rec.final_answer = ""
+        task_rec.failure_reason = None
+        task_rec.generated_patch = ""
+        task_rec.verification = None
+        task_rec.test_observability = None
+        task_rec.started_at = None
+        task_rec.finished_at = None
+        store.save_task(manifest.job_id, task_rec)
+        reset_count += 1
+    return reset_count
+
+
 def _capture_local_git_diff(workspace: Path) -> str:
     """Capture tracked/staged working-tree diff in a local git repo without mutating its index."""
     if not (workspace / ".git").exists():
@@ -281,6 +345,43 @@ class JobManager:
             model_name=source.model_name,
         )
 
+    def resume_job(self, job_id: str) -> JobManifest | None:
+        """Resume and restart incomplete tasks inside the exact same ``job_id`` folder.
+
+        Preserves already-COMPLETED tasks untouched, clears stale artifacts for incomplete
+        tasks, resets them to PENDING, and re-schedules execution on this same job.
+        """
+        manifest = self.store.load_job(job_id)
+        if manifest is None:
+            return None
+        if manifest.status in {JobStatus.QUEUED, JobStatus.RUNNING}:
+            raise RuntimeError(f"Job '{job_id}' is already active ({manifest.status.value}).")
+
+        reset_count = reset_incomplete_tasks_for_resume(self.store, manifest)
+        if reset_count == 0:
+            raise ValueError(f"Job '{job_id}' has no incomplete tasks to resume.")
+
+        task_inputs = [
+            JobTaskInput(
+                task_key=t.task_key,
+                instance_id=t.instance_id,
+                repo=t.repo,
+                problem_statement=t.problem_statement,
+                workspace_path=t.workspace_path,
+            )
+            for t in manifest.tasks
+        ]
+        manifest.status = JobStatus.QUEUED
+        manifest.finished_at = None
+        self.store.save_job(manifest)
+        self.event_bus.publish(job_id, "job_status", manifest.to_dict())
+
+        with self._state_lock:
+            self._cancel_events[manifest.job_id] = threading.Event()
+        fut = self._executor.submit(self._run_job, manifest.job_id, task_inputs, True)
+        fut.add_done_callback(lambda f, jid=manifest.job_id: self._log_worker_failure(jid, f))
+        return manifest
+
     def cancel_job(self, job_id: str) -> JobManifest | None:
         """Request immediate stop for an active job, or mark a stale RUNNING/QUEUED job cancelled."""
         manifest = self.store.load_job(job_id)
@@ -318,8 +419,8 @@ class JobManager:
 
         return manifest
 
-    def _run_job(self, job_id: str, task_inputs: list[JobTaskInput]) -> None:
-        """Execute all tasks in ``job_id`` sequentially inside a background thread."""
+    def _run_job(self, job_id: str, task_inputs: list[JobTaskInput], resume: bool = False) -> None:
+        """Execute tasks in ``job_id`` sequentially; auto-pause if the LLM becomes unavailable."""
         manifest = self.store.load_job(job_id)
         if manifest is None:
             return
@@ -331,7 +432,9 @@ class JobManager:
             return
 
         manifest.status = JobStatus.RUNNING
-        manifest.started_at = datetime.now(timezone.utc).isoformat()
+        if not resume or not manifest.started_at:
+            manifest.started_at = datetime.now(timezone.utc).isoformat()
+        manifest.finished_at = None
         self.store.save_job(manifest)
         self.event_bus.publish(job_id, "job_status", manifest.to_dict())
 
@@ -344,6 +447,7 @@ class JobManager:
 
         any_failed = False
         any_succeeded = False
+        paused_due_to_llm = False
 
         try:
             with tunnel_ctx:
@@ -351,9 +455,17 @@ class JobManager:
                 with self._state_lock:
                     self._active_clients[job_id] = client
                 try:
+                    # Probe endpoint health upfront when the client supports health_check().
+                    health_fn = getattr(client, "health_check", None)
+                    if callable(health_fn):
+                        health_fn()
+
                     for task_rec, task_input in zip(manifest.tasks, task_inputs):
                         if cancel_ev.is_set():
                             break
+                        if resume and task_rec.status == TaskRunStatus.COMPLETED:
+                            any_succeeded = True
+                            continue
                         ok = self._run_single_task(
                             manifest,
                             task_rec,
@@ -364,6 +476,19 @@ class JobManager:
                         if ok:
                             any_succeeded = True
                         else:
+                            # Auto-stop remaining tasks if the LLM endpoint became unavailable.
+                            if not cancel_ev.is_set() and is_llm_unavailable_reason(task_rec.failure_reason):
+                                paused_due_to_llm = True
+                                if task_rec.agent_status != "PAUSED":
+                                    task_rec.agent_status = "PAUSED"
+                                if not (task_rec.failure_reason or "").startswith("LLM unavailable"):
+                                    task_rec.failure_reason = (
+                                        f"LLM unavailable — paused for resume: {task_rec.failure_reason}"
+                                    )
+                                self.store.save_task(job_id, task_rec)
+                                self.event_bus.publish(job_id, "task_status", task_rec.to_dict())
+                                self.store.save_job(manifest)
+                                break
                             any_failed = True
                         if not cancel_ev.is_set():
                             self.store.save_job(manifest)
@@ -374,15 +499,30 @@ class JobManager:
                     if callable(close_fn):
                         close_fn()
         except Exception as exc:
-            # Mark unstarted tasks failed if tunnel or LLM client creation errored.
-            any_failed = True
-            for task_rec in manifest.tasks:
-                if task_rec.status in {TaskRunStatus.PENDING, TaskRunStatus.RUNNING}:
-                    task_rec.status = TaskRunStatus.FAILED
-                    task_rec.agent_status = "CANCELLED" if cancel_ev.is_set() else "ERROR"
-                    task_rec.failure_reason = "Stopped by user." if cancel_ev.is_set() else f"{type(exc).__name__}: {exc}"
-                    task_rec.finished_at = datetime.now(timezone.utc).isoformat()
-                    self.store.save_task(job_id, task_rec)
+            # Auto-pause job without failing unstarted tasks if tunnel/LLM endpoint is unavailable.
+            err_text = f"{type(exc).__name__}: {exc}"
+            if cancel_ev.is_set():
+                pass
+            elif is_llm_unavailable_reason(err_text) or manifest.use_tunnel:
+                paused_due_to_llm = True
+                for task_rec in manifest.tasks:
+                    if task_rec.status == TaskRunStatus.RUNNING:
+                        task_rec.status = TaskRunStatus.FAILED
+                        task_rec.agent_status = "PAUSED"
+                        task_rec.failure_reason = f"LLM unavailable — paused for resume: {err_text}"
+                        task_rec.finished_at = datetime.now(timezone.utc).isoformat()
+                        self.store.save_task(job_id, task_rec)
+                        self.event_bus.publish(job_id, "task_status", task_rec.to_dict())
+                manifest.sync_error = None
+            else:
+                any_failed = True
+                for task_rec in manifest.tasks:
+                    if task_rec.status in {TaskRunStatus.PENDING, TaskRunStatus.RUNNING}:
+                        task_rec.status = TaskRunStatus.FAILED
+                        task_rec.agent_status = "ERROR"
+                        task_rec.failure_reason = err_text
+                        task_rec.finished_at = datetime.now(timezone.utc).isoformat()
+                        self.store.save_task(job_id, task_rec)
 
         if cancel_ev.is_set():
             now = datetime.now(timezone.utc).isoformat()
@@ -394,6 +534,8 @@ class JobManager:
                     task_rec.finished_at = now
                     self.store.save_task(job_id, task_rec)
             manifest.status = JobStatus.CANCELLED
+        elif paused_due_to_llm:
+            manifest.status = JobStatus.PAUSED
         elif any_failed and any_succeeded:
             manifest.status = JobStatus.PARTIAL_FAILED
         elif any_failed:

@@ -13,6 +13,7 @@ class JobStatus(str, Enum):
 
     QUEUED = "QUEUED"
     RUNNING = "RUNNING"
+    PAUSED = "PAUSED"
     COMPLETED = "COMPLETED"
     PARTIAL_FAILED = "PARTIAL_FAILED"
     FAILED = "FAILED"

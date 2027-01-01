@@ -855,3 +855,120 @@ def test_atomic_write_text_retries_permission_error_and_cleans_tmp(
     assert target.read_text(encoding="utf-8") == '{"status":"RUNNING"}\n'
     assert not list(tmp_path.glob("*.tmp"))
 
+
+def test_is_llm_unavailable_reason_classification() -> None:
+    from src.jobs.executor import is_llm_unavailable_reason
+
+    assert is_llm_unavailable_reason("LLM call failed: RemoteLLMUnavailableError: Exhausted 4 attempts")
+    assert is_llm_unavailable_reason("TunnelError: SSH tunnel exited early")
+    assert is_llm_unavailable_reason("ConnectError: connection refused")
+    assert not is_llm_unavailable_reason("LLM call failed after compaction: ContextOverflowError: max_model_len")
+    assert not is_llm_unavailable_reason("Aborted after 3 consecutive parse errors: invalid JSON")
+    assert not is_llm_unavailable_reason("pytest exited with 1")
+
+
+def test_job_auto_pauses_on_llm_unavailable_and_resumes_same_job(tmp_path: Path) -> None:
+    from src.llm import RemoteLLMUnavailableError
+
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    (workspace / "a.txt").write_text("hello\n", encoding="utf-8")
+
+    # Phase 1: Task 1 succeeds, Task 2 hits RemoteLLMUnavailableError -> Task 3 stays PENDING, job PAUSED.
+    phase = {"online": False}
+    call_counter = {"n": 0}
+
+    class FlakyEndpointLLM:
+        def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None) -> FakeLLMResponse:
+            call_counter["n"] += 1
+            if not phase["online"] and call_counter["n"] >= 2:
+                raise RemoteLLMUnavailableError("Health check failed: connection refused")
+            return FakeLLMResponse(content=f"Completed call {call_counter['n']}")
+
+    store = JobDiskStore(tmp_path / "jobs")
+    catalog = TaskCatalogService(
+        task_id_map_path=tmp_path / "task_id_map.json",
+        tasks_jsonl_path=tmp_path / "tasks.jsonl",
+        snapshots_dir=tmp_path / "snapshots",
+    )
+    manager = JobManager(
+        store=store,
+        catalog=catalog,
+        event_bus=LiveEventBus(),
+        client_factory=FlakyEndpointLLM,
+        max_workers=1,
+    )
+    app = create_app(
+        job_manager=manager,
+        catalog=catalog,
+        llm_service=RemoteLLMService(dotenv_path=tmp_path / ".env"),
+        frontend_dist_dir=tmp_path / "no_dist",
+    )
+
+    with TestClient(app) as client:
+        create_res = client.post(
+            "/api/jobs",
+            json={
+                "name": "Pause and resume test",
+                "max_steps": 5,
+                "mode": "native",
+                "verify_tests": False,
+                "tasks": [
+                    {"task_key": "t1", "problem_statement": "First", "workspace_path": str(workspace)},
+                    {"task_key": "t2", "problem_statement": "Second", "workspace_path": str(workspace)},
+                    {"task_key": "t3", "problem_statement": "Third", "workspace_path": str(workspace)},
+                ],
+            },
+        )
+        assert create_res.status_code == 201
+        job_id = create_res.json()["job_id"]
+        t1_folder = create_res.json()["tasks"][0]["task_folder"]
+        t2_folder = create_res.json()["tasks"][1]["task_folder"]
+
+        deadline = time.monotonic() + 5.0
+        detail: dict[str, Any] = {}
+        while time.monotonic() < deadline:
+            detail = client.get(f"/api/jobs/{job_id}").json()
+            if detail["status"] in {"PAUSED", "FAILED", "COMPLETED", "PARTIAL_FAILED"}:
+                break
+            time.sleep(0.05)
+
+        assert detail["status"] == "PAUSED", detail
+        assert detail["tasks"][0]["status"] == "COMPLETED"
+        assert detail["tasks"][1]["status"] == "FAILED"
+        assert detail["tasks"][1]["agent_status"] == "PAUSED"
+        assert "LLM unavailable" in (detail["tasks"][1]["failure_reason"] or "")
+        # Task 3 must NOT have started once the LLM became unavailable.
+        assert detail["tasks"][2]["status"] == "PENDING"
+        assert detail["tasks"][2]["steps_count"] == 0
+
+        t1_step1_before = (tmp_path / "jobs" / job_id / t1_folder / "step_0001.json").read_text(encoding="utf-8")
+        # Stale error step inside task 2 must be wiped when resuming task 2 in-place.
+        assert (tmp_path / "jobs" / job_id / t2_folder / "step_0001.json").is_file()
+
+        # Phase 2: bring LLM back online and resume the exact same job_id.
+        phase["online"] = True
+        resume_res = client.post(f"/api/jobs/{job_id}/resume")
+        assert resume_res.status_code == 200
+        assert resume_res.json()["job_id"] == job_id
+
+        deadline2 = time.monotonic() + 5.0
+        resumed_detail: dict[str, Any] = {}
+        while time.monotonic() < deadline2:
+            resumed_detail = client.get(f"/api/jobs/{job_id}").json()
+            if resumed_detail["status"] in {"COMPLETED", "FAILED", "PAUSED", "PARTIAL_FAILED"}:
+                break
+            time.sleep(0.05)
+
+        assert resumed_detail["status"] == "COMPLETED", resumed_detail
+        assert all(t["status"] == "COMPLETED" for t in resumed_detail["tasks"])
+        # Task 1 step trace must remain completely untouched (not re-executed).
+        t1_step1_after = (tmp_path / "jobs" / job_id / t1_folder / "step_0001.json").read_text(encoding="utf-8")
+        assert t1_step1_after == t1_step1_before
+        # Resuming an already-completed job returns 400 (no incomplete tasks).
+        already_done = client.post(f"/api/jobs/{job_id}/resume")
+        assert already_done.status_code == 400
+        # Total LLM calls: 1 (t1) + 1 failed (t2) + 1 resumed (t2) + 1 (t3) = 4.
+        assert call_counter["n"] == 4
+
+

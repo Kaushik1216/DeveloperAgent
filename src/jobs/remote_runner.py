@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from src.jobs.catalog import TaskCatalogService
-from src.jobs.executor import JobManager
+from src.jobs.executor import JobManager, reset_incomplete_tasks_for_resume
 from src.jobs.git_info import capture_agent_git_metadata
 from src.jobs.models import JobManifest, JobStatus, JobTaskInput, TaskRunStatus
 from src.jobs.storage import JobDiskStore
@@ -103,6 +103,11 @@ def main(argv: list[str] | None = None) -> int:
         default="",
         help="Shared Python executable to use when --backend=venv (prepends its bin/ dir to PATH).",
     )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume an existing job in-place: keep COMPLETED tasks and restart incomplete ones.",
+    )
     args = parser.parse_args(argv)
 
     repo_root = Path(__file__).resolve().parents[2]
@@ -173,12 +178,20 @@ def main(argv: list[str] | None = None) -> int:
     manifest.use_tunnel = False
     if not manifest.model_name:
         manifest.model_name = os.getenv("LLM_MODEL", "")
-    manifest.status = JobStatus.QUEUED
-    store.save_job(manifest)
-
     jdir = store.job_dir(args.job_id)
     pid_file = jdir / "remote.pid"
     cancel_file = jdir / ".cancel"
+    if args.resume:
+        # Remove stale .cancel flag from previous manual stop before starting the cancel watcher.
+        if cancel_file.exists():
+            try:
+                cancel_file.unlink()
+            except OSError:
+                pass
+        reset_incomplete_tasks_for_resume(store, manifest)
+    manifest.status = JobStatus.QUEUED
+    manifest.finished_at = None
+    store.save_job(manifest)
     pid_file.write_text(f"{os.getpid()}\n", encoding="utf-8")
 
     catalog = TaskCatalogService(
@@ -227,7 +240,7 @@ def main(argv: list[str] | None = None) -> int:
     ]
 
     try:
-        manager._run_job(args.job_id, task_inputs)
+        manager._run_job(args.job_id, task_inputs, resume=args.resume)
     except Exception as exc:
         fresh = store.load_job(args.job_id)
         if fresh is not None:
