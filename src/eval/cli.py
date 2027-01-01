@@ -1,4 +1,4 @@
-"""CLI entrypoint for running the Developer Agent evaluation harness."""
+"""CLI entrypoint for running the LangChain/LangGraph Developer Agent evaluation harness."""
 
 from __future__ import annotations
 
@@ -6,7 +6,8 @@ import argparse
 from contextlib import nullcontext
 from pathlib import Path
 
-from src.agent.loop import AgentConfig
+from src.agent.langchain_agent import AgentConfig
+from src.agent.langchain_models import create_chat_openai_model
 from src.llm import LLMConfig, RemoteLLMClient, SSHTunnel, TunnelConfig
 from src.prompt.builder import PromptConfig
 
@@ -20,7 +21,7 @@ def _build_parser() -> argparse.ArgumentParser:
     """Define CLI flags for running benchmark evaluation suites."""
     parser = argparse.ArgumentParser(
         prog="python -m src.eval",
-        description="Run the Developer Agent evaluation harness over a tasks.jsonl manifest.",
+        description="Run the LangChain/LangGraph Developer Agent evaluation harness over tasks.jsonl.",
     )
     parser.add_argument(
         "--tasks",
@@ -40,17 +41,24 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--repo", default=None, help="Filter tasks by repository slug.")
     parser.add_argument("--limit", type=int, default=None, help="Maximum number of tasks to evaluate.")
     parser.add_argument("--max-steps", type=int, default=30, help="Maximum ReAct steps per task.")
+    parser.add_argument(
+        "--provider",
+        choices=("remote_client", "langchain_openai"),
+        default="remote_client",
+        help="LLM transport: wrapped RemoteLLMClient or native langchain_openai.ChatOpenAI.",
+    )
     parser.add_argument("--tunnel", action="store_true", help="Open SSH tunnel to remote LLM.")
     parser.add_argument("--no-verify", action="store_true", help="Skip ground-truth pytest verification.")
-    parser.add_argument("--no-docker", action="store_true", help="Run tasks directly on host instead of Docker sandbox.")
+    parser.add_argument(
+        "--no-docker",
+        action="store_true",
+        help="Run tasks directly on host instead of Docker sandbox.",
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Load filtered tasks, wire tunnel/client/runner, and write benchmark reports.
-
-    Exists as the standalone CLI entrypoint for baseline and regression eval runs.
-    """
+    """Load filtered tasks, wire tunnel/client/runner, and write benchmark reports."""
     args = _build_parser().parse_args(argv)
     tasks = load_tasks(args.tasks, repo_filter=args.repo, limit=args.limit)
     llm_cfg = LLMConfig.from_env()
@@ -66,7 +74,6 @@ def main(argv: list[str] | None = None) -> int:
     ws_mgr = TaskWorkspaceManager(args.snapshots, use_docker=not args.no_docker)
     reporter = EvalReporter(args.output_dir)
     eval_cfg = EvalConfig(output_dir=Path(args.output_dir), verify_tests=not args.no_verify)
-    # Open an SSH tunnel only when --tunnel is passed (skip when running on the GPU server).
     tunnel_ctx = (
         SSHTunnel(TunnelConfig.from_env(verify_vllm_health=True))
         if args.tunnel
@@ -74,14 +81,31 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     with tunnel_ctx:
-        with RemoteLLMClient(llm_cfg) as client:
+        if args.provider == "langchain_openai":
+            chat_model = create_chat_openai_model(
+                base_url=llm_cfg.base_url,
+                api_key=llm_cfg.api_key,
+                model=llm_cfg.model,
+                temperature=llm_cfg.temperature,
+                max_tokens=llm_cfg.max_output_tokens,
+                enable_thinking=getattr(llm_cfg, "enable_thinking", None),
+            )
             runner = EvalRunner(
                 workspace_manager=ws_mgr,
-                agent_factory=DefaultAgentFactory(client, agent_cfg),
+                agent_factory=DefaultAgentFactory(chat_model, agent_cfg),
                 reporter=reporter,
                 config=eval_cfg,
             )
             summary = runner.run(tasks)
+        else:
+            with RemoteLLMClient(llm_cfg) as client:
+                runner = EvalRunner(
+                    workspace_manager=ws_mgr,
+                    agent_factory=DefaultAgentFactory(client, agent_cfg),
+                    reporter=reporter,
+                    config=eval_cfg,
+                )
+                summary = runner.run(tasks)
 
     print(
         f"Completed {summary.total_tasks} tasks: "
